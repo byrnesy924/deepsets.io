@@ -1,0 +1,56 @@
+# Chat limits: change them here, then plan + apply (docs/pipeline_map.md, section E).
+# They reach the Lambda as environment variables (src/chat/limits.py reads them at start-up).
+
+variable "rate_per_minute" {
+  type        = number
+  default     = 5
+  description = "Questions per visitor per minute (then 429 with Retry-After)."
+}
+
+variable "rate_per_day" {
+  type        = number
+  default     = 60
+  description = "Questions per visitor per UTC day."
+}
+
+variable "daily_cap_usd" {
+  type        = number
+  default     = 1.00
+  description = "Model spend per UTC day, all visitors together (then 503 over_budget)."
+}
+
+variable "price_input_per_mtok" {
+  type        = number
+  default     = 0.10
+  description = "The model's $ per million input tokens (prices usage for the cap)."
+}
+
+variable "price_output_per_mtok" {
+  type        = number
+  default     = 0.50
+  description = "The model's $ per million output tokens."
+}
+
+variable "max_concurrency" {
+  type        = number
+  default     = 5
+  description = "Chats running at once (reserved concurrency). More are throttled before any code runs; also bounds how far the daily cap can be overshot."
+}
+
+variable "chat_core" {
+  type        = string
+  default     = "src.chat.dummy_core:DummyCore"
+  description = "module:Class of the chat core (the dummy until the AI-engineering feature)."
+}
+
+variable "package" {
+  type        = string
+  default     = "../../build/chat-lambda.zip"
+  description = "Built by `uv run python -m src.build_chat_lambda` (path relative to this stack)."
+}
+
+variable "origin_secret_parameter" {
+  type        = string
+  default     = "/deepsets/chat/origin-secret"
+  description = "SSM SecureString shared with the Worker (step 4.5). Only its name is used here."
+}

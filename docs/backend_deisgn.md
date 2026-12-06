@@ -91,22 +91,26 @@ since 2026-11-29; `content_hash` and `graph_version` in `src/export_web_graph.py
 - Separate from `schemaVersion` (the shape of the file; part 4).
 
 ### Storage
+Hosting moved from AWS CloudFront to **Cloudflare** on 2026-12-02 (AWS would not verify the
+account for CloudFront); the data stays on AWS.
 ```
-s3://<site-bucket>/index.html, assets/…                     the built web app (`npm run build`)
-s3://<public-bucket>/graph/v1/<graphVersion>.json          immutable; Cache-Control: public, max-age=31536000, immutable
-s3://<public-bucket>/graph/v1/latest.json                   {graphVersion, url, sha256}; Cache-Control: max-age=60
+Worker static assets (Cloudflare)    index.html, assets/…   the built web app (`npm run deploy`)
+r2://boiler-room-graph/graph/v1/<graphVersion>.json         immutable; Cache-Control: public, max-age=31536000, immutable
+r2://boiler-room-graph/graph/v1/latest.json                 {graphVersion, url, sha256}; Cache-Control: public, max-age=60
 s3://<private-bucket>/silver/cleaned_boiler_room_data/run=<runId>/data.parquet
 s3://<private-bucket>/silver/cleaned_boiler_room_data/run=<runId>/_manifest.json
 s3://<private-bucket>/web-state/<graphVersion>/layout_state.json
 s3://<private-bucket>/web-state/<graphVersion>/manifest.json
 ```
-- **Site bucket:** kept separate from the graph bucket, so a site deploy (`s3 sync --delete`)
-  can never delete graph files.
-- **Public bucket:** no public access; served only through CloudFront (origin access control),
-  gzip/brotli. The site, the graph and `/api/*` share one CloudFront distribution (one origin
-  for the browser), so no CORS headers are needed.
-- **Private bucket:** never served. S3 versioning on. The layout state is the one file that can't
-  be rebuilt: losing it moves every island on the next export.
+- **Site:** uploaded with each Worker version (`wrangler deploy`), separate from the graph, so a
+  site deploy can never change or delete graph files. Previous deploys' hashed assets stay
+  reachable, so open tabs keep working.
+- **Graph bucket (Cloudflare R2):** no public URL; only the Worker reads it (binding) and serves
+  it at `map.deepsets.io/graph/*`, cached at the edge by path. The site, the graph and `/api/*`
+  share one origin, so no CORS headers are needed. R2 speaks the S3 API, so the publisher uses
+  the same `S3Storage` code with an R2 endpoint.
+- **Private bucket (AWS S3):** never served. Versioning on. The layout state is the one file that
+  can't be rebuilt: losing it moves every island on the next export.
 - **Graph manifest** (`manifest.json`): `graphVersion`, `schemaVersion`, `sha256`, silver
   `runId`, exporter git commit, flags used (`--fresh-communities`, `--relayout`), node and edge
   counts, and the exporter's stability line (islands kept, core artists unmoved).
@@ -117,7 +121,8 @@ s3://<private-bucket>/web-state/<graphVersion>/manifest.json
 2. Validate the payload against `schemaVersion` (contract tests); stop on failure.
 3. Upload `graph/v1/<graphVersion>.json`; read it back and check the SHA-256.
 4. Upload the layout state and manifest under `web-state/<graphVersion>/`.
-5. Overwrite `latest.json` with the new version; invalidate only `latest.json` in CloudFront.
+5. Overwrite `latest.json` with the new version. No invalidation: its 60 s `Cache-Control` is
+   the only staleness (the site follows within about 2 minutes).
 
 Steps 3–4 come before 5, so `latest.json` never points at a missing file.
 
@@ -125,38 +130,46 @@ Steps 3–4 come before 5, so `latest.json` never points at a missing file.
   The next export warm-starts from that version's layout state.
 - **Retention:** keep the last 10 graph versions; never delete the version `latest.json` points
   at or the one before it (open tabs and chat answers may still name it). Each version is its
-  own key, and S3 lifecycle rules work by age, not by "keep the newest N keys", so the publish
+  own key, and bucket lifecycle rules work by age, not by "keep the newest N keys", so the publish
   script deletes the old versions. Keep every layout state and manifest (small).
 
 ### What a visit does
-1. The browser loads the site (static files from S3/CloudFront).
+1. The browser loads the site from Cloudflare's static-asset store (the Worker code doesn't run).
 2. It fetches `graph/v1/latest.json` (tiny, cached ≤ 60 s), then the versioned graph file it
-   names (cached forever at the CDN and in the browser).
+   names (cached forever at the edge and in the browser). These two run the Worker, which reads R2
+   only on an edge-cache miss.
 3. All layout, colours and communities are already in the file; the browser only draws.
-4. Chat questions go to the chat Lambda, which loads the graph named in `latest.json` and keeps
-   it in memory between requests until the pointer changes.
+4. Chat questions go to `/api/v1/*`; the Worker passes them through to the chat Lambda, which
+   fetches the graph named in `latest.json` from the same public URLs and keeps it in memory
+   between requests until the pointer changes.
 
 ### Local development
-Unchanged: export, `npm run data:sync`, dev server. In production `VITE_GRAPH_URL` points at
-`latest.json`, and `StaticFileSource` follows the pointer (small front-end change).
+Export, `npm run data:sync`, dev server (`npm run dev -- --mode published` follows a locally
+published `latest.json`; `npm run worker:dev` runs the real Worker). Production builds use
+`--mode published`. Runbook: `docs/pipeline_map.md`, section A.
 
-## Cloud architecture (proposed, 2026-11-26)
+## Cloud architecture (Cloudflare edge + AWS, 2026-12-04)
 ```
-                    ┌──────────── CloudFront: one distribution, one domain ─────────────┐
- browser ─────────► │ /*            → S3 site bucket   (web app)                          │
-                    │ /graph/v1/*   → S3 public bucket (graph files, latest.json)          │
-                    │ /api/v1/*     → Lambda Function URL (chat, streamed, not cached)     │
-                    └─────────────────────────────────────────────────────────────────────┘
- chat Lambda ─────► SSM Parameter Store (LLM key) · DynamoDB (rate limits, spend, feedback) · LLM API
- laptop / GitHub Actions (OIDC role)
-   clean ─► silver run ─► S3 private bucket ─► export ─► publish ─► S3 public bucket + web-state/
+                    ┌──────── Cloudflare: one Worker at map.deepsets.io (free plan) ────────┐
+ browser ─────────► │ /*            → static assets (web app; Worker code doesn't run)       │
+                    │ /graph/v1/*   → Worker → R2 bucket boiler-room-graph (edge-cached)     │
+                    │ /api/v1/*     → Worker → AWS Lambda Function URL (chat; streamed,      │
+                    │                 not cached; secret header + client IP added; phase 4)  │
+                    └────────────────────────────────────────────────────────────────────────┘
+ chat Lambda ─────► graph over HTTPS (map.deepsets.io/graph/v1/) · SSM (LLM key, origin secret)
+                    · DynamoDB (rate limits, spend, feedback) · LLM API
+ laptop / GitHub Actions (AWS: OIDC role, no stored key; Cloudflare: scoped tokens)
+   clean ─► silver run ─► S3 private bucket ─► export ─► publish ─► R2 (graph) + S3 web-state/
 ```
+Infrastructure as code: `infra/bootstrap`, `infra/account` (budgets, GitHub OIDC provider),
+`infra/pipeline` (private bucket, publisher role), `infra/edge` (Cloudflare zone `deepsets.io`,
+R2 bucket); the Worker is deployed by wrangler from `web/wrangler.jsonc`; `infra/chat` in phase 4.
 
 ## Cost principles
 Cost is a first-class requirement. Rules for every design choice:
 1. **No always-on resources.** Everything is pay-per-use and scales to ~$0 when idle.
-2. **Precompute static files rather than serve APIs.** CloudFront and S3 serve them cheaply,
-   mostly within the always-free tier. Only chat runs compute per request.
+2. **Precompute static files rather than serve APIs.** Cloudflare serves them on its free plan
+   (static assets free and unlimited; R2 has no egress fees). Only chat runs compute per request.
 3. **No database until a query needs one.** The graph (0.45 MB gzip) fits in a Lambda's memory;
    silver data is parquet in S3. Add Postgres only when a concrete query can't be answered from
    files.
@@ -169,7 +182,8 @@ Cost is a first-class requirement. Rules for every design choice:
 | NAT gateway, VPC Lambdas | ~$32+/month per NAT | Nothing needs a private network | A private database exists |
 | RDS / Aurora Postgres | ~$12–45+/month | Files are enough at this size | Ad-hoc SQL over many runs is needed |
 | API Gateway | per request | HTTP APIs don't stream; Function URLs are free | Need usage plans or API keys |
-| AWS WAF | $5+/month | DynamoDB rate limits cover it (check CloudFront's flat-rate Free plan) | Abuse that the caps don't stop |
+| AWS WAF | $5+/month | DynamoDB rate limits, plus Cloudflare's free rate-limiting rule | Abuse that the caps don't stop |
+| AWS CloudFront, Route 53 | ~$0–1/month | AWS refused to verify the account for CloudFront (2026-12-02); Cloudflare's free plan covers CDN and DNS | The account is verified and AWS-only hosting is wanted (draft in git history: `infra/web`) |
 | Secrets Manager | $0.40/secret/month | SSM SecureString (standard tier) is free | Need automatic rotation |
 | Step Functions, ECR | small | One manual job doesn't need orchestration | Phase 6 automation |
 | Neptune, OpenSearch / vector DB | $$ | In-memory graph tools answer the chat's questions | Graph grows far beyond memory |
@@ -178,9 +192,10 @@ Cost is a first-class requirement. Rules for every design choice:
 | Concern | Choice | Notes |
 |---|---|---|
 | Infrastructure as code | Terraform (decided 2026-11-26) | S3 backend with native lockfile (no DynamoDB lock table) |
-| Identity | IAM Identity Center (SSO) for people; GitHub OIDC role for CI | No long-lived access keys anywhere |
-| Storage | S3: site, public (graph), private (silver, web-state, versioned) | Block public access on all |
-| CDN | CloudFront with origin access control | One distribution for site, graph and API |
+| Identity | IAM Identity Center (SSO) for people; GitHub OIDC role for CI; scoped Cloudflare tokens (GitHub environment secrets) | No long-lived AWS keys; Cloudflare doesn't accept GitHub OIDC, so its CI tokens are narrow, expiring and rotated |
+| Storage | AWS S3 private bucket (silver, web-state; versioned, Block Public Access); Cloudflare R2 graph bucket (no public URL) | R2 through the S3 API (`S3Storage` + `r2_client`) |
+| Edge / CDN | Cloudflare Worker with static assets, at `map.deepsets.io` (free plan) | One origin for site, graph and API; security headers from `web/security/headers.json` |
+| DNS | Cloudflare (zone `deepsets.io`; registrar Porkbun) | Free; replaces Route 53 |
 | Batch jobs | Python via `uv`, run locally or in GitHub Actions | Lambda container later (phase 6) |
 | Chat compute | Lambda with a Function URL and response streaming | Python (decided 2026-11-26) |
 | Chat state | DynamoDB on-demand, TTL | Rate limits, daily spend, feedback |
@@ -198,7 +213,7 @@ Cost is a first-class requirement. Rules for every design choice:
 |---|---|---|
 | 0 | Account, guardrails, IaC bootstrap | $0 |
 | 1 | Local pipeline changes (graphVersion, silver runs, publish script), no AWS | $0 |
-| 2 | Storage and static hosting (S3, CloudFront) | ~$0–1 |
+| 2 | Storage (S3 private bucket, R2) and hosting (Cloudflare Worker, DNS) | ~$0 |
 | 3 | Publishing from GitHub Actions (OIDC), rollback, retention | ~$0 |
 | 4 | Chat backend (Lambda streaming, DynamoDB limits, SSM key) | ~$0–2 + LLM tokens (capped) |
 | 5 | Observability and cost review | ~$0 |
@@ -219,14 +234,15 @@ Cost is a first-class requirement. Rules for every design choice:
    - version the clean job's parquet by `runId` with a manifest;
    - `publish` script (validate, upload, hash check, pointer, skip if unchanged, rollback, retention), tested with `moto`;
    - `StaticFileSource` follows `latest.json`.
-4. **Storage and hosting (plan phase 2):** private versioned bucket (back up
-   `layout_state.json` on day one), site and public buckets, one CloudFront distribution with OAC,
-   cache headers checked with `curl`.
-5. **Publishing automation (plan phase 3):** GitHub OIDC role with least privilege, a manual
-   publish workflow and a site deploy workflow, a rehearsed rollback.
+4. **Storage and hosting (plan phase 2):** done 2026-12-04. Private versioned S3 bucket
+   (`layout_state.json` backed up on day one), R2 graph bucket, Cloudflare Worker at
+   `map.deepsets.io`, cache headers checked with `curl`.
+5. **Publishing automation (plan phase 3):** done 2026-12-04. GitHub OIDC role with least
+   privilege, a manual publish workflow and a site deploy workflow, a rehearsed rollback.
 6. **Chat endpoint and feedback endpoint (plan phase 4)** to contract part 6 (requirements in
    6.6). The front end's mock streams from stage 6 are the reference examples. Python Lambda with
-   response streaming (decided 2026-11-26).
+   response streaming (decided 2026-11-26) behind the Worker's `/api/*` proxy, with a **dummy chat
+   core** (a thinking step, then "I don't know!") so the back end is complete without any LLM.
 7. **Observability and cost (plan phase 5):** log retention, alarms with email, cost allocation
    tag, monthly cost review.
 8. **Time filter (plan phase 6; README TODO 10, contract part 5):** precompute static files
@@ -238,6 +254,14 @@ Cost is a first-class requirement. Rules for every design choice:
     weights. `platform` (the source site) doesn't exist yet; it arrives with multiple scrapers
     (`docs/web_scraper_design.md`, stage 6, cross-site deduplication). Until then the silver
     `duplicate_tracks` check warns and lists the affected sets.
+11. **Chat AI engineering (separate feature, after plan phase 4):** replace the dummy chat core
+    with the real one behind the same Python interface: the LLM loop, the four graph tools
+    (`search_nodes`, `get_neighbours`, `shortest_path`, `community_summary`), prompts, grounding
+    (6.6 #3, #11), and evaluation. Choose the provider here: Anthropic API (key in SSM) or Amazon
+    Bedrock (IAM permission; check model access and quotas first); compare on the real prompts'
+    token counts, with prompt caching; the model choice dominates cost. The only back-end change
+    is that credential (SSM parameter or Bedrock permission on the chat role) plus the provider's
+    monthly limit; the phase 4 caps (daily spend, concurrency) apply from the first real call.
 
 # Front end ↔ back end contract
 **Kept identical in `docs/front_end_design.md` and `docs/backend_deisgn.md`; change both
@@ -263,8 +287,9 @@ The front end never computes edges, communities or positions. If a feature needs
   implementation is `src/export_web_graph.py`; the front end's validator is the valibot schema in
   `web/src/datasource/contract.ts`.
 - **Delivery now:** one JSON file, fetched from `VITE_GRAPH_URL` (default `/data/graph.v1.json`).
-- **Delivery with the back end (proposed):** precomputed offline and served from S3 behind
-  CloudFront; nothing is computed when a visitor loads the site. Pipeline, storage layout and
+- **Delivery with the back end (in force since 2026-12-02):** precomputed offline and served from
+  Cloudflare R2 by the site's Worker at `/graph/v1/`, same origin as the site; nothing is
+  computed when a visitor loads the site. Pipeline, storage layout and
   publish steps: `docs/backend_deisgn.md`, "Graph versioning, storage and publishing".
   - Each artifact is immutable at a versioned path, `graph/v1/<graphVersion>.json`, and is cached forever.
   - A small pointer, `graph/v1/latest.json` = `{ "graphVersion", "url", "sha256" }`, has a short cache. The front end reads the pointer first.
@@ -446,7 +471,8 @@ only; failures are silent (logged in the console).
 
 #### 6.6 Requirements on the back end (from the front end's point of view)
 1. **Streaming:** `meta` within ~2 s of the request; no buffering anywhere (Lambda response
-   streaming, CloudFront and any proxy); `Cache-Control: no-cache`; a `: ping` comment every
+   streaming, the Cloudflare Worker that proxies `/api/*`, and any other proxy);
+   `Cache-Control: no-cache`; a `: ping` comment every
    15 s while nothing else is sent.
 2. **Event shape:** exactly as 6.2; every `data` is one line of JSON; one `done` or `error` at
    the end of every stream, even after a failure mid-answer.
@@ -463,8 +489,9 @@ only; failures are silent (logged in the console).
    turn stops costing money.
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
-9. **Security:** keys stay server-side; CORS allows the site's origin only (and the
-   `Content-Type` preflight); room for a bot-check header (e.g. Turnstile) later.
+9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker
+   proxies `/api/*`), so no CORS is needed, and the back end accepts only requests that came
+   through that proxy; room for a bot-check header (e.g. Turnstile) later.
 10. **Tool events:** a `tool` start and end for every tool call, with name, input and timing;
     a human `status` label for each, phrased for users.
 11. **Graph versions:** answer from the latest published graph and name it in `meta`; the

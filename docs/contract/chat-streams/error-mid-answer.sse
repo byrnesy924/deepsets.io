@@ -1,0 +1,9 @@
+event: meta
+data: {"conversationId":"c_test","messageId":"m_test","graphVersion":"20260101T000000Z-dfc9dc3c"}
+
+event: delta
+data: {"text":"Partial answer "}
+
+event: error
+data: {"code":"upstream","message":"The model didn't answer."}
+

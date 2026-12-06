@@ -12,10 +12,15 @@
     "binding": "ASSETS",
     // A missing file is a real 404: the app has no client-side routes (state is in ?node=).
     "not_found_handling": "none",
-    // Only /graph/* runs the Worker. Everything else is served straight from the asset store,
-    // which is free and unlimited, and never counts toward the 100k Worker requests/day.
-    "run_worker_first": ["/graph/*"],
+    // Only /graph/* and /api/* run the Worker. Everything else is served straight from the
+    // asset store, which is free and unlimited, and never counts toward the 100k requests/day.
+    "run_worker_first": ["/graph/*", "/api/*"],
   },
+
+  // Secrets (set with `npx wrangler secret put <NAME>`, never in this file; they survive
+  // deploys): CHAT_ORIGIN = the chat Lambda's Function URL (terraform -chdir=infra/chat output
+  // function_url), CHAT_ORIGIN_SECRET = the shared secret (SSM /deepsets/chat/origin-secret).
+  // For `npm run worker:dev`, put local values in web/.dev.vars (gitignored).
 
   "r2_buckets": [{ "binding": "GRAPH", "bucket_name": "boiler-room-graph" }],
 

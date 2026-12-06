@@ -1,0 +1,2 @@
+# Copy to backend.hcl (gitignored). Same bucket as every stack; each stack has its own key.
+bucket = "boiler-room-tfstate-<account-id>"
