@@ -15,6 +15,7 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 | Undo a graph or a site change (or redo it) | D. Roll back | Yes |
 | Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
 | Put a new version of the chat back end live | F. Deploy the chat Lambda | Yes |
+| Find out why the chat is broken | G. Diagnose a broken chat | No (test requests; each chat turn counts toward your own rate limit) |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
@@ -199,6 +200,81 @@ curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_req
   the zip is reproducible, so it is byte for byte the old package.
 - The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
   the Function URL changes or the secret is rotated (section E).
+
+### G. Diagnose a broken chat (find which link fails)
+The chain: **browser → Worker (`map.deepsets.io/api/*`) → Lambda Function URL → FastAPI app →
+graph (`/graph/v1/`) + DynamoDB limits**. Test the links in order, from the repo root; the first
+one that fails is where the break is. Set once: `$env:AWS_PROFILE = "bra-admin"`.
+
+**1. Is the site (and the Worker) up?**
+```powershell
+curl.exe -sI https://map.deepsets.io/ | Select-String "HTTP/|content-security-policy"
+```
+`200` + the CSP header: Cloudflare, DNS, the certificate and the Worker's assets are fine.
+
+**2. Is the chat back end reachable through the Worker?** (no model, no quota; the smoke check
+runs this every 6 hours)
+```powershell
+curl.exe -s https://map.deepsets.io/api/v1/healthz       # {"ok":true}
+```
+
+**3. A full turn through the Worker, timed:**
+```powershell
+curl.exe -s -o NUL -w "status %{http_code} after %{time_total}s`n" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+Healthy: `200`, then `meta` … `done`, events arriving as they are produced (not all at once).
+
+**4. Split the chain: the Lambda directly, with the secret** (bypasses the Worker entirely):
+```powershell
+$url = terraform -chdir=infra/chat output -raw function_url
+$s = aws ssm get-parameter --name /deepsets/chat/origin-secret --with-decryption --query Parameter.Value --output text
+curl.exe -N -H "X-Origin-Secret: $s" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" "${url}api/v1/chat"
+Remove-Variable s
+curl.exe -s -o NUL -w "without the secret: %{http_code}`n" -X POST "${url}api/v1/chat"     # 403 = reachable and guarded
+```
+- Step 4 streams but step 3 doesn't: the break is **between the Worker and the Lambda** (step 6).
+- Step 4 fails too: the break is **in the Lambda** (step 5).
+
+**5. The Lambda's side: its logs** (kept 14 days):
+```powershell
+aws logs tail /aws/lambda/deepsets-chat --since 30m                                  # everything
+aws logs tail /aws/lambda/deepsets-chat --since 30m --filter-pattern '"chat_turn"'   # one line per turn (5.1)
+aws lambda get-function --function-name deepsets-chat --query "Configuration.[State,LastUpdateStatus]"
+aws cloudwatch describe-alarms --alarm-name-prefix deepsets-chat --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+```
+Look for `Traceback`, `ModuleNotFoundError` (a bad `CHAT_CORE` or package), `no graph available`
+(the graph fetch failed), `couldn't record chat spend` (DynamoDB). Fix the code or setting and
+redeploy (section F), or rebuild the previous commit to undo.
+
+**6. The Worker's side: its secrets and its log**
+```powershell
+cd web; npx wrangler secret list; cd ..      # CHAT_ORIGIN and CHAT_ORIGIN_SECRET must both be listed
+```
+Watch the Worker while you repeat step 3 in another terminal. **Its warnings can print header
+values, the secret included**, so filter the output and never paste it anywhere unredacted:
+```powershell
+cd web; npx wrangler tail --format pretty | ForEach-Object { ($_ -replace '[0-9a-fA-F]{32,}', '<redacted>') -replace 'raw bytes: "[^"]*"', 'raw bytes: <redacted>' }
+```
+`chat proxy: request to <host> failed: …` names the host the Worker tried: if it isn't
+`<id>.lambda-url.eu-west-2.on.aws`, re-set `CHAT_ORIGIN` **by pasting it at the prompt**
+(`npx wrangler secret put CHAT_ORIGIN`, value from
+`terraform -chdir=infra/chat output -raw function_url`).
+
+**What each symptom means**
+
+| Symptom (site or step 3) | Where | Fix |
+|---|---|---|
+| `502` "The chat service didn't answer." in **under a second** | Worker can't send to the Lambda: bad `CHAT_ORIGIN`, or a secret with a hidden BOM (section E) | Step 6: re-set the secret(s) by pasting; rotate if a secret was printed |
+| `502` "Chat is not configured." | A Worker secret is missing | `npx wrangler secret put CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` |
+| `403` through the site | The Worker's secret ≠ the Lambda's (SSM) | Rotate both (section E), restart the Lambda |
+| `502`/`500` from step 4 too | The Lambda itself | Step 5 (logs), then redeploy or undo (section F) |
+| `502` "The map data couldn't be loaded." | The Lambda can't read the live graph | `curl.exe -s https://map.deepsets.io/graph/v1/latest.json`; publish or roll back the graph (B, D) |
+| `429` with `Retry-After` | Per-visitor limit (5/min, 60/day) | Wait; limits in section E |
+| `503` `over_budget` / "Chat is resting for today." | The daily cap was reached | Today's spend: section E; it resets at midnight UTC |
+| Answer arrives all at once at the end | Something is buffering the stream | Compare step 3 with step 4 to see which side buffers |
+| The chat answers with canned example replies | The site was built without `--mode published` (mock chat) | Redeploy the site (section C) |
+| An `ALARM` email (`deepsets-chat-*`) or a failed `smoke` run | The alarm's description, or the failed step, names the failure | Start at step 5 (alarm) or the matching step above (smoke) |
 
 ### Step by step (same code; useful when one step needs a rerun or a flag)
 | Step | Command | Check |
