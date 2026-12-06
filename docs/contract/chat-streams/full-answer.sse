@@ -1,0 +1,30 @@
+event: meta
+data: {"conversationId":"c_test","messageId":"m_test","graphVersion":"20260101T000000Z-dfc9dc3c"}
+
+event: status
+data: {"label":"Looking up Ben UFO"}
+
+event: tool
+data: {"callId":"t1","name":"get_neighbours","phase":"start","input":{"id":"Ben UFO"}}
+
+event: tool
+data: {"callId":"t1","name":"get_neighbours","phase":"end","ok":true,"ms":12.5,"summary":"3 neighbours"}
+
+event: delta
+data: {"text":"[Ben UFO](node:Ben%20UFO) is linked to "}
+
+event: delta
+data: {"text":"[Joy Orbison](node:Joy%20Orbison) and a ghost."}
+
+event: focus
+data: {"focusId":"f1","kind":"path","nodeIds":["Ben UFO","Joy Orbison"],"label":"Ben UFO → Joy Orbison"}
+
+event: focus
+data: {"focusId":"f2","kind":"island","nodeIds":[],"label":"Island 1","communityKey":1}
+
+event: suggestions
+data: {"items":["Who else played with Ben UFO?","Show island 1"]}
+
+event: done
+data: {"stopReason":"end","usage":{"inputTokens":1200,"outputTokens":85}}
+

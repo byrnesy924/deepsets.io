@@ -27,9 +27,20 @@ function cloudflareFiles(): Plugin {
 
 // Sigma + graphology are split into their own chunk automatically, because GraphCanvas is
 // loaded with a dynamic import() (React.lazy). The page shell paints before they download.
+// `npm run dev -- --mode published` sends the chat to /api/v1 (src/config.ts). Locally that goes
+// to the back end run with uvicorn (src/chat/app.py docstring), adding the secret the Worker
+// would add in production. `dev` is the local secret, not the real one.
+const localChatBackend = {
+  '/api': {
+    target: 'http://localhost:8000',
+    headers: { 'X-Origin-Secret': 'dev' },
+  },
+};
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), cloudflareFiles()],
   build: { target: 'es2022' },
+  server: { proxy: localChatBackend },
   preview: { headers: { ...securityHeaders } },
   test: {
     environment: 'node',

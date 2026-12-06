@@ -159,8 +159,8 @@ token scoping and rotation · CloudTrail and Cloudflare audit logs · CI workflo
 | 3.5 | Upload the latest silver run to `silver/cleaned_boiler_room_data/run=<id>/` in the private bucket so CI has an input. | [You] |
 | 3.6 | ✅ (2026-12-04; first run needed the `sub` fix in 3.2) Workflow `publish-graph.yml` (manual trigger; inputs `fresh_communities`, `relayout`): OIDC login → download the latest silver run → write the R2 keys to a temporary `[r2]` profile → `refresh_web_graph --skip-clean --target s3` (pulls the live layout state first). | [Agent] drafts, [Together] review, [You] run it |
 | 3.7 | ✅ (2026-12-04) Rewrite the deploy job in `.github/workflows/web.yml`: after the quality gates pass on `main`, `npm run deploy` with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Quality gates stay on every PR (no secrets needed). | [Agent] drafts, [You] push and watch it |
-| 3.8 | AWS half done 2026-12-04 (CloudTrail showed the refused `sub`); Cloudflare audit log still to look at. Find the evidence: the workflow's `AssumeRoleWithWebIdentity` event in CloudTrail (who, which repo, when), and the token use in Cloudflare's audit log. | [Together] |
-| 3.9 | Rehearse a rollback: `publish_graph --target s3 rollback <previous>`, watch the site follow within ~2 minutes, then roll forward. Check the old-chunk question from Phase 2 after the second CI deploy. | [You] |
+| 3.8 | ✅ 2026-12-04 (CloudTrail showed the refused `sub`; Cloudflare audit log shows `ci-deploy-site` as the deploy's actor). Find the evidence: the workflow's `AssumeRoleWithWebIdentity` event in CloudTrail (who, which repo, when), and the token use in Cloudflare's audit log. | [Together] |
+| 3.9 | ✅ graph rollback rehearsed 2026-12-04 (A ⇄ `20261204T231540Z-bf20fa74`, site followed in ~1 min; directions in `docs/pipeline_map.md` D); old chunks still served after a deploy (200). Rehearse a rollback: `publish_graph --target s3 rollback <previous>`, watch the site follow within ~2 minutes, then roll forward. Check the old-chunk question from Phase 2 after the second CI deploy. | [You] |
 | 3.10 | Calendar reminders: quarterly `--fresh-communities` run (TODO 1); rotate the Cloudflare tokens before they expire. | [You] |
 
 **Check:** a workflow run publishes a new `graphVersion` (or `unchanged` with no data change); a
@@ -173,32 +173,79 @@ but the Cloudflare side does, and what limits the damage if a Cloudflare token l
 ## Phase 4: Chat backend (~$0–2/month + LLM tokens, capped)
 **Goal:** contract part 6 is live, streamed, grounded, and unable to overspend.
 
-**To rewrite before starting (hosting moved to Cloudflare, 2026-12-02):** steps 4.5 and 4.7
-assume CloudFront in front of the Lambda (the `/api/*` behaviour, the secret origin header) and
-the graph in S3. Options to decide then: the Worker proxies `/api/*` to the Lambda Function URL
-(same origin, the secret header added by the Worker, streaming passed through), or the browser
-calls the Function URL directly (CORS, `connect-src`). The Lambda reads the graph from R2 (a
-read-only R2 token in SSM) or from a copy in the private bucket.
+**Rewritten for Cloudflare (2026-12-04).** The chat stays an AWS Lambda (Python); the Worker at
+map.deepsets.io passes `/api/*` through to it, so the browser talks to one origin.
+
+```
+browser ──POST /api/v1/chat──► Worker (map.deepsets.io) ──+ secret header + client IP──► Lambda Function URL
+        ◄──── SSE stream, passed straight through ◄──────────────────────────────── (response streaming)
+                                                                                     │ reads
+                       map.deepsets.io/graph/v1/latest.json + version file (HTTPS) ◄─┘ the same graph the browser draws
+                       DynamoDB (rate limit, daily spend, feedback) · SSM (LLM key, origin secret)
+```
+
+**Decided 2026-12-06:**
+- **Python streaming: FastAPI + AWS Lambda Web Adapter** (your previous setup; the adapter's
+  `examples/fastapi-response-streaming`). `StreamingResponse` with `text/event-stream`, the
+  adapter in response-stream mode (`AWS_LWA_INVOKE_MODE=response_stream`), packaged as a zip with
+  the adapter's Lambda layer (no container image, no ECR). The same app runs locally with
+  `uvicorn`, so local tests exercise the deployed code.
+- **LLM provider: deferred to the AI-engineering feature** (design doc TODO 11): Anthropic API
+  (key in SSM) or Amazon Bedrock (IAM permission, no key; check model access and quotas on this
+  account first). Phase 4's dummy core calls no LLM, so phase 4 provisions neither; the core
+  interface hides the provider. Cost is driven far more by the model (Haiku vs Sonnet/Opus:
+  20-40x) and prompt caching than by the provider.
+
+**Decisions (proposed 2026-12-04, confirm in 4.1):**
+- **Routing: the Worker proxies `/api/*`.** Same origin: no CORS, CSP `connect-src 'self'`
+  unchanged, the Lambda's address never reaches the browser. (Alternative not chosen: the browser
+  calls the Function URL directly; needs CORS and a CSP entry, and the Function URL would be
+  callable by anyone, so the secret header couldn't be enforced.)
+- **Only the Worker can call the Lambda:** it adds a shared secret header (a Worker secret, and
+  an SSM parameter the Lambda reads); requests without it get 403. Rotatable like any token.
+- **Client identity for rate limiting:** the Worker sets `X-Client-IP` from `CF-Connecting-IP`,
+  overwriting anything the browser sent; the Lambda trusts it only alongside a valid secret, and
+  stores only a hash.
+- **The graph:** the Lambda fetches `latest.json` and the version file from
+  `https://map.deepsets.io/graph/v1/` over HTTPS (public already: no credential, no IAM). The
+  chat therefore reasons over exactly the file the browser renders (contract part 2's "mirrors
+  the rendered graph"); it re-reads the 60 s pointer and keeps the version file in memory while
+  warm. Extra chat-only data, if any, comes from the same export under the same graphVersion
+  (private bucket, `s3:GetObject` on `web-state/*`).
+- **Split of work:** phase 4 is the back end only. The chat core sits behind one Python
+  interface; here it is a **dummy** (a thinking step, then "I don't know!"), so the whole path
+  works and is tested end to end. The real core (LLM loop, tools, prompts, grounding) is a
+  separate AI-engineering feature you build later, plugged into the same interface without
+  changing the back end.
+
+**Cost:** Lambda and DynamoDB on-demand fit the free tier at this traffic; one Worker request
+per chat message. With the dummy core there are no LLM tokens; once the real core lands they
+are the only real cost, capped three ways (provider monthly limit, DynamoDB daily cap, reserved
+concurrency), all built in this phase.
 
 **Concepts:** Lambda (runtime, handler, cold/warm start, memory, timeout, concurrency) ·
-Function URLs and response streaming · SSE · DynamoDB (partition keys, on-demand, TTL,
-conditional and atomic updates) · SSM SecureString and KMS · CloudFront origin headers.
+Function URLs and response streaming · SSE · reverse proxies and passing cancellation through ·
+shared-secret origin protection · DynamoDB (partition keys, on-demand, TTL, conditional and
+atomic updates) · SSM SecureString · Worker secrets · edge rate limiting.
 
 | # | Step | Who |
 |---|---|---|
-| 4.1 | Language: **Python** (decided). Agree the streaming setup from your previous implementation. The front end's event validator is TypeScript, so contract-test the Python stream by running the recorded mock streams and the deployed output through it (or port it to a Python test). | [Together] |
-| 4.2 | Chat core, built and tested locally first: request validation (6.6 #6, #8), graph loaded into memory from `latest.json`, tools (`search_nodes`, `get_neighbours`, `shortest_path`, `community_summary`), LLM loop, stream writer that holds back unfinished links and drops unknown ids (6.6 #3). Tested against the front end's recorded mock streams. | [Agent] writes, [You] write the tool for one of the four, [Together] review prompts |
-| 4.3 | DynamoDB table design: one table, keys `rate#<clientHash>#<minute>`, `spend#<yyyy-mm-dd>`, `feedback#<messageId>`; TTL on rate rows. Walk through an atomic `ADD` with a condition, and why the client IP is hashed. | [Together] design, [Agent] drafts Terraform, [You] apply |
-| 4.4 | Put the LLM key in SSM yourself: `aws ssm put-parameter --type SecureString`. Terraform only references the name, so the value never lands in state. | [You] |
-| 4.5 | Lambda + Function URL (`RESPONSE_STREAM`, auth `NONE`, the function rejects requests without CloudFront's secret header) + role (`ssm:GetParameter` on the one parameter, `dynamodb:UpdateItem`/`PutItem` on the table, `s3:GetObject` on `graph/v1/*`) + log group (14 days) + timeout and memory set explicitly. | [Agent] drafts, [Together] read plan, [You] apply |
-| 4.6 | Concurrency ceiling: set reserved concurrency (e.g. 5). New accounts may have a quota of 10, and AWS keeps 10 unreserved, so request a (free) quota increase first if refused. | [You] |
-| 4.7 | CloudFront `/api/*` behaviour: caching disabled, POST allowed, origin request policy forwards the body headers and `CloudFront-Viewer-Address`, origin custom secret header. The 15 s `: ping` keeps the stream inside CloudFront's origin read timeout. | [Agent] drafts, [You] apply |
-| 4.8 | Verify with `curl -N`: `meta` within 2 s, pings, `done` at the end; abort mid-stream and confirm in the logs that the model call stopped (6.6 #7); hit the rate limit and see 429 with `Retry-After`. | [Together] |
-| 4.9 | Set the provider's monthly spend limit and the daily cap value; trigger `over_budget` with a tiny test cap. | [You] |
-| 4.10 | Feedback endpoint (6.5), idempotent per `messageId`. | [Agent], [You] verify the item in DynamoDB |
+| 4.1 | Agree the setup. **Python streaming:** FastAPI + Lambda Web Adapter (decided above). **The core interface:** e.g. `answer(request, graph, history) -> iterator of contract events` (6.x), plus how tools see the graph. **Contract testing:** the front end's event validator is TypeScript, so run the recorded mock streams and the deployed output through it (or port it to a Python test). Confirm the decisions above. | [Together] |
+| 4.2 | ✅ 2026-12-06: `src/chat/` (app, request, graph, harness, links, events, core), 64 tests, contract stream fixtures in `docs/contract/chat-streams/` checked by `web/src/chat/contractStreams.test.ts`. Harness around a **stub core**, local first: request validation (6.6 #6, #8), graph loader (HTTPS, pointer refresh, graphVersion check), stream writer that holds back unfinished links and drops unknown ids (6.6 #3), `: ping` every 15 s, stop on client disconnect (6.6 #7). Tests replay the front end's recorded mock streams. | [Agent] writes, [You] review |
+| 4.3 | ✅ 2026-12-06 (`src/chat/dummy_core.py` + test; streamed locally through uvicorn, 403 without the secret). **Dummy chat core** behind the 4.1 interface: streams a "thinking" step (`status`, e.g. `"Thinking…"`), then the answer `"I don't know!"` (`delta`), then `done` (`stopReason: "end"`). No LLM call, no tools: it proves the whole path and the contract. The real core (LLM loop, tools, prompts, grounding) is a separate feature, built later behind the same interface (design doc TODO 11). | [You] write it, [Agent] reviews |
+| 4.4 | Decided 2026-12-06: table `deepsets-chat` (`infra/chat`; on-demand, TTL `expires_at`, request-rate ceiling, deletion protection), 5/min and 60/day per visitor, $1/day cap, client key = HMAC(origin secret, IP; IPv6 /64). Code: `src/chat/limits.py` (moto tests); how to change limits: `docs/pipeline_map.md` E. DynamoDB table design: one table, keys `rate#<clientHash>#<minute>`, `spend#<yyyy-mm-dd>`, `feedback#<messageId>`; TTL on rate rows. Walk through an atomic `ADD` with a condition, and why the client IP is hashed. | [Together] design, [Agent] drafts Terraform, [You] apply |
+| 4.5 | Secrets in SSM, set by you so values never land in Terraform state: the origin secret (`aws ssm put-parameter --type SecureString`); the LLM key comes with the AI-engineering feature, if the provider is the Anthropic API. The same origin secret goes into the Worker: `npx wrangler secret put CHAT_ORIGIN_SECRET`, and into the GitHub `production` environment only if CI must set it. | [You] |
+| 4.6 | Drafted 2026-12-06: `src/build_chat_lambda.py` → `build/chat-lambda.zip` (reproducible; arm64, Python 3.13, chat group only; boto3 from the runtime), `infra/chat/lambda.tf` (Lambda Web Adapter layer v30, role, 14-day logs, Function URL + the two public-access statements required since Oct 2025), limits as variables in `infra/chat/variables.tf`; the app reads the origin secret from SSM at start-up and serves `/healthz`. Terraform `infra/chat`: Lambda (packaged per 4.1) + Function URL (`RESPONSE_STREAM`, auth `NONE`, the handler rejects requests without the secret) + role (`ssm:GetParameter` on the origin-secret parameter, `dynamodb:UpdateItem`/`PutItem` on the table; no S3 unless 4.1 adds chat-only data; no LLM access yet: the AI-engineering feature adds either the LLM-key parameter or a Bedrock permission) + log group (14 days) + timeout and memory set explicitly. | [Agent] drafts, [Together] read plan, [You] apply |
+| 4.7 | Pending 2026-12-06: the account's limit is 10 (AWS keeps 10 unreserved, so no reservation is possible); increase to 1000 requested in Service Quotas. Once approved: `terraform -chdir=infra/chat plan`/`apply` sets `max_concurrency` (5, `infra/chat/variables.tf`). Until then the account limit caps the chat at 10. Concurrency ceiling: reserved concurrency (e.g. 5). Accounts may have a quota of 10 with 10 kept unreserved, so request a (free) quota increase first if refused. | [You] |
+| 4.8 | Drafted 2026-12-06: `web/worker/chatProxy.ts` (+ 9 tests); `run_worker_first` gains `/api/*`; the Function URL is a Worker **secret** `CHAT_ORIGIN` (not committed: direct calls would still use up Lambda concurrency), next to `CHAT_ORIGIN_SECRET`; the published build's chat uses `/api/v1`, and `npm run dev -- --mode published` proxies it to local uvicorn. Worker `/api/*` proxy: `run_worker_first` gains `/api/*`; POST (and OPTIONS) only, body size limit, never cached, adds the secret and `X-Client-IP`, strips spoofed copies, streams the body through, aborts the Lambda call when the visitor disconnects. Unit tests like `serveGraph`'s; `wrangler.jsonc` var `CHAT_ORIGIN` = the Function URL. Front end: `VITE_CHAT_URL=/api/v1` in the published build. | [Agent] writes, [Together] review, deployed by CI |
+| 4.9 | Verify through map.deepsets.io with `curl -N`: `meta` within 2 s, pings, `done` at the end; the Function URL called directly returns 403; abort mid-stream and confirm in the logs that the model call stopped (6.6 #7); a stream that stays quiet survives through the Worker; hit the rate limit and see 429 with `Retry-After`. | [Together] |
+| 4.10 | Spend caps: the daily cap mechanism (the dummy core reports a fixed fake token count, so the cap can be tested without an LLM); trigger `over_budget` with a tiny test cap. The provider's monthly limit is set with the AI-engineering feature. Optional: Cloudflare's free rate-limiting rule on `/api/*` (blocks floods before the Worker or the Lambda). | [You] |
+| 4.11 | Feedback endpoint (6.5), idempotent per `messageId`, through the same proxy. | [Agent], [You] verify the item in DynamoDB |
 
-**Check:** the front end's chat works against the deployed endpoint; the back end's output passes the front end's event validator.
-**Done when:** you can explain where every dollar of chat cost comes from and which three things cap it.
+**Check:** the front end's chat works at map.deepsets.io against the deployed Lambda; the back
+end's output passes the front end's event validator; the Function URL refuses direct calls.
+**Done when:** you can explain where every dollar of chat cost comes from and which three things
+cap it, and why a direct call to the Function URL fails.
 
 ---
 
@@ -284,3 +331,10 @@ Phase 2:
 Phase 3:
 - OpenID Connect (OIDC) = Authorisation method built on top of OAuth2
 - Built CI/CD Pipeline with Github actions --> AWS trusts Github Action using OICD rather than having a key (currently using a key on my laptop)
+- Github creates a key for only 60 mins, and only from the main branch from this repo --> Need to merge request into main in order to work
+- Adding the IDs rather than repo name also makes it unique --> cant be created again by a second repo or stolen repo name/account
+- Cloudflare has to use a bearer token --> secret
+
+Phase 4:
+- Put a secret in Cloudfront that workers use to access AWS and initate the lambda; 403 on any other request
+- Used FastAPI for response streaming lambda --> see chat documentation and folder

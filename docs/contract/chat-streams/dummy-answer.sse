@@ -1,0 +1,12 @@
+event: meta
+data: {"conversationId":"c_test","messageId":"m_test","graphVersion":"20260101T000000Z-dfc9dc3c"}
+
+event: status
+data: {"label":"Thinking…"}
+
+event: delta
+data: {"text":"I don't know!"}
+
+event: done
+data: {"stopReason":"end","usage":{"inputTokens":0,"outputTokens":0}}
+

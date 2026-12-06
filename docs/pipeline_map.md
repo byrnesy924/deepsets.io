@@ -12,6 +12,8 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 | Look at new data, new communities or a new layout before anyone else sees it | A. Preview locally | No (reads the live layout state only) |
 | Put a new graph live at map.deepsets.io | B. Publish the graph | Yes |
 | Put a new version of the website live | C. Deploy the site | Yes |
+| Undo a graph or a site change (or redo it) | D. Roll back | Yes |
+| Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
@@ -67,9 +69,7 @@ Summary shows what is live.
 uv run python -m src.publish_graph --target s3 publish
 ```
 
-Either way: unchanged data ends with `unchanged` (nothing written). A bad graph?
-`uv run python -m src.publish_graph --target s3 rollback <previous graphVersion>`
-(`status` lists the kept versions).
+Either way: unchanged data ends with `unchanged` (nothing written). A bad graph? See D.
 
 ### C. Deploy the site (goes live immediately)
 **Preview first:** `cd web; npm run dev` (fast, with hot reload) or `npm run worker:dev` (the
@@ -80,7 +80,86 @@ checks (typecheck, lint, tests, build, bundle budget, Playwright + axe), then de
 `npm run deploy` and smoke-tests the live headers. Pull requests run the checks only.
 
 **Laptop way:** `cd web; npm run deploy` (builds with `--mode published`, then `wrangler deploy`;
-needs `npx wrangler login`). Undo the last deploy: `npx wrangler rollback`.
+needs `npx wrangler login`). Undo a deploy: see D.
+
+### D. Roll back (and forward)
+Rehearsed 2026-12-04 (backend build plan, step 3.9): the site followed in about a minute.
+
+**The graph.** A rollback only moves the pointer `graph/v1/latest.json` to an older version;
+version files are immutable and the last 10 are kept (never the live or the previous one), so it
+is instant and can be repeated in either direction. Needs the `--target s3` settings below.
+```powershell
+uv run python -m src.publish_graph --target s3 status                       # kept versions, which is live
+uv run python -m src.publish_graph --target s3 rollback <older graphVersion> # back
+uv run python -m src.publish_graph --target s3 rollback <newer graphVersion> # forward again: same command
+```
+Watch the site follow (expect the switch within ~60 s; a browser reload may take up to another 60 s):
+```powershell
+1..8 | ForEach-Object { (Get-Date -Format T) + "  " + (curl.exe -s https://map.deepsets.io/graph/v1/latest.json | ConvertFrom-Json).graphVersion; Start-Sleep 20 }
+```
+- Rollback only offers versions that still have their layout state (`hasState: true` in `status`).
+- The next publish warm-starts from whatever is live after the rollback (`pull-state` follows
+  the pointer), so the map continues from the version you rolled back to.
+- A rolled-back-from version stays kept until retention removes it, so rolling forward works
+  later too.
+
+**The site.** Each deploy is a Worker version; wrangler can switch back to an earlier one:
+```powershell
+cd web
+npx wrangler deployments list        # recent deploys and their version ids
+npx wrangler rollback                # back to the previous version (asks for a reason)
+npx wrangler rollback <version-id>   # to a specific version, also forwards again
+```
+A site rollback is undone by the next deploy (any merge into `main`): fix the code, or revert the
+commit, before merging again. Graph and site roll back independently.
+
+### E. Regular upkeep
+**Every few months: fresh communities** (TODO 1). Communities otherwise only grow from the
+previous ones. Preview first (A, step 3 with `--fresh-communities`), then publish (B, tick
+`fresh_communities`).
+
+**Before a token expires: rotate it.** Every credential the project uses:
+
+| Credential | Where it lives | Used by | Expires |
+|---|---|---|---|
+| AWS: SSO session `bra-admin` | your laptop | you | hours; `aws sso login --profile bra-admin` |
+| AWS: `boiler-room-publisher` role | nothing stored (OIDC) | publish-graph | one hour per run; no rotation |
+| Cloudflare `ci-deploy-site` | GitHub secret `CLOUDFLARE_API_TOKEN` | web.yml deploy | its TTL end date |
+| Cloudflare R2 `ci-publish-graph` | GitHub secrets `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | publish-graph | its TTL end date |
+| Cloudflare R2 `publish-graph` | laptop, `[r2]` in `~/.aws/credentials` | laptop publishes | its TTL, if set |
+| Cloudflare `terraform-edge` | your password manager | `infra/edge` | its TTL, if set |
+| wrangler login | laptop | laptop deploys | refreshes itself; `npx wrangler login` |
+
+Rotate with **new, swap, check, delete**, so nothing is ever without a working credential:
+1. **New:** create a token with the same permissions (Cloudflare dashboard) and a new end date.
+   Rolling the old token is quicker, but check its end date afterwards: rolling changes the
+   value, not necessarily the expiry.
+2. **Swap:** replace the value where it lives (GitHub: Settings → Environments → `production` →
+   the secret → Update; laptop: `aws configure --profile r2`).
+3. **Check:** run what uses it: publish-graph (expect `unchanged`), or re-run the last `web`
+   deploy, or `terraform -chdir=infra/edge plan` (expect No changes).
+4. **Delete** the old token in Cloudflare.
+
+A token found in a log, a commit or a chat: delete it first, then create the new one.
+
+**Chat limits** (decided 2026-12-06: 5 questions a minute and 60 a day per visitor, $1 a day for
+all model use). They are environment variables on the chat Lambda, read at start-up by
+`LimitSettings.from_env()` in `src/chat/limits.py` (defaults there):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CHAT_RATE_PER_MINUTE` | 5 | questions per visitor per minute (then 429 with `Retry-After`) |
+| `CHAT_RATE_PER_DAY` | 60 | questions per visitor per UTC day |
+| `CHAT_DAILY_CAP_USD` | 1.00 | all visitors together, per UTC day (then 503 `over_budget`) |
+| `CHAT_PRICE_INPUT_PER_MTOK` / `CHAT_PRICE_OUTPUT_PER_MTOK` | 0.10 / 0.50 | the model's $ per million tokens, to price usage; set to the real model's when one is chosen |
+
+To change one: edit the variable's `default` in `infra/chat/variables.tf` (`rate_per_minute`,
+`rate_per_day`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
+`max_concurrency`: chats running at once, default 5), then
+`terraform -chdir=infra/chat plan` and `apply`; the next cold start picks it up. Don't change it in the AWS console:
+Terraform would put it back. A "visitor" is a keyed hash of the IP (IPv6: its /64), never the
+IP itself. Today's spend, in micro-dollars:
+`aws dynamodb get-item --table-name deepsets-chat --key '{\"pk\":{\"S\":\"spend#YYYYMMDD\"}}'`.
 
 ### Step by step (same code; useful when one step needs a rerun or a flag)
 | Step | Command | Check |

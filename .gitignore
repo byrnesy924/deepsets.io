@@ -178,8 +178,9 @@ web/public/data/
 web/public/graph/
 !web/src/lib/
 web/test-results/
-# wrangler dev's local state (simulated R2) and cache
+# wrangler dev's local state (simulated R2) and cache; local Worker secrets
 web/.wrangler/
+web/.dev.vars
 web/playwright-report/
 
 # Terraform (infra/). The provider lock file (.terraform.lock.hcl) IS committed.

@@ -66,7 +66,7 @@ version of it), and only the `GraphSource` implementation changes.
 | 5 | Scale | Tiered loading (overview of top nodes + per-community chunks on zoom), compact columnar/binary contract v2, perf overlay, cosmos.gl spike if needed | Deferred until the new scrapers grow the data (README TODO 12) |
 | 6 | Chat UI (mocked) | Chat panel to contract part 6: streaming state machine, Markdown answers with clickable `node:`/`island:`/`path:` links, "Show on map" chips (the map moves only on click), thumbs up / down, debug tool panel; recorded mock streams | Done 2026-11-25 (mocked; see 6 below) |
 | 7 | Back-end integration | `ApiGraphSource`; chat against the real endpoint (built by the project owner to contract part 6.6) | |
-| 8 | Hosting and CI | S3 + CloudFront via IaC, CSP/security headers, cache policy, CI gates (typecheck, lint, test, build, bundle budget, axe) | In progress 2026-11-26: Terraform, CI and deploy scripts written and checked locally; AWS apply pending (see 8 below) |
+| 8 | Hosting and CI | Cloudflare Worker + R2 (planned as S3 + CloudFront; switched 2026-12-02), CSP/security headers, cache policy, CI gates (typecheck, lint, test, build, bundle budget, axe) | Done 2026-12-04: live at https://map.deepsets.io, deployed by CI on merge to `main` (see 8 below) |
 
 Stages 2–4 depend only on the contract, so they can go ahead while the back end is still
 changing. Stage 5 changes the contract (v2), so agree it with the data-engineering work first.
@@ -462,8 +462,9 @@ backend build plan, Phase 2). Site at `https://map.deepsets.io`.
 - **Cache policy:** `assets/*` (hashed) `immutable`, one year (`_headers`); `index.html`
   revalidated (Cloudflare's default for assets); `graph/v1/latest.json` 60 s; versioned graph
   files one year, immutable. The build emits `.assetsignore` so the local-dev copies in `data/`
-  and `graph/` are never uploaded. Open question: whether a new deploy removes the previous
-  deploy's hashed chunks (an open tab could then fail a lazy load); check after the first deploys.
+  and `graph/` are never uploaded. Checked 2026-12-04: after a deploy that renamed the main
+  chunk, the previous deploy's chunk still returned 200, so open tabs keep lazy-loading; no
+  reload-on-chunk-error handler needed.
 - **Graph data:** published by the back end (`src/publish_graph.py --target s3`, see
   docs/pipeline_map.md). Production builds use `--mode published` (`npm run build:published`).
 - **CI** (`.github/workflows/web.yml`): typecheck, lint, format check, unit tests, build, bundle
@@ -504,8 +505,9 @@ The front end never computes edges, communities or positions. If a feature needs
   implementation is `src/export_web_graph.py`; the front end's validator is the valibot schema in
   `web/src/datasource/contract.ts`.
 - **Delivery now:** one JSON file, fetched from `VITE_GRAPH_URL` (default `/data/graph.v1.json`).
-- **Delivery with the back end (proposed):** precomputed offline and served from S3 behind
-  CloudFront; nothing is computed when a visitor loads the site. Pipeline, storage layout and
+- **Delivery with the back end (in force since 2026-12-02):** precomputed offline and served from
+  Cloudflare R2 by the site's Worker at `/graph/v1/`, same origin as the site; nothing is
+  computed when a visitor loads the site. Pipeline, storage layout and
   publish steps: `docs/backend_deisgn.md`, "Graph versioning, storage and publishing".
   - Each artifact is immutable at a versioned path, `graph/v1/<graphVersion>.json`, and is cached forever.
   - A small pointer, `graph/v1/latest.json` = `{ "graphVersion", "url", "sha256" }`, has a short cache. The front end reads the pointer first.
@@ -687,7 +689,8 @@ only; failures are silent (logged in the console).
 
 #### 6.6 Requirements on the back end (from the front end's point of view)
 1. **Streaming:** `meta` within ~2 s of the request; no buffering anywhere (Lambda response
-   streaming, CloudFront and any proxy); `Cache-Control: no-cache`; a `: ping` comment every
+   streaming, the Cloudflare Worker that proxies `/api/*`, and any other proxy);
+   `Cache-Control: no-cache`; a `: ping` comment every
    15 s while nothing else is sent.
 2. **Event shape:** exactly as 6.2; every `data` is one line of JSON; one `done` or `error` at
    the end of every stream, even after a failure mid-answer.
@@ -704,8 +707,9 @@ only; failures are silent (logged in the console).
    turn stops costing money.
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
-9. **Security:** keys stay server-side; CORS allows the site's origin only (and the
-   `Content-Type` preflight); room for a bot-check header (e.g. Turnstile) later.
+9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker
+   proxies `/api/*`), so no CORS is needed, and the back end accepts only requests that came
+   through that proxy; room for a bot-check header (e.g. Turnstile) later.
 10. **Tool events:** a `tool` start and end for every tool call, with name, input and timing;
     a human `status` label for each, phrased for users.
 11. **Graph versions:** answer from the latest published graph and name it in `meta`; the

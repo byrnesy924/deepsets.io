@@ -2,6 +2,7 @@
  * The Cloudflare Worker behind https://map.deepsets.io.
  *
  *   /graph/*      this code: read the file from R2 (the GRAPH binding), cached at the edge
+ *   /api/*        this code: pass the chat through to the Lambda (chatProxy.ts)
  *   everything    Cloudflare's static-asset handler serves dist/ directly; this code doesn't
  *   else          run at all (wrangler.jsonc: run_worker_first), so those requests are free
  *
@@ -10,6 +11,7 @@
  * object metadata and we pass them through.
  */
 import { productionHeaders } from '../security/securityHeaders';
+import { proxyChat } from './chatProxy';
 
 // Only the parts of Cloudflare's runtime this file uses (ports): the tests pass fakes.
 export interface GraphObject {
@@ -27,6 +29,8 @@ export interface EdgeCache {
 interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> };
   GRAPH: GraphBucket;
+  CHAT_ORIGIN?: string; // Worker secret: the Lambda Function URL
+  CHAT_ORIGIN_SECRET?: string; // Worker secret: shared with the Lambda (SSM)
 }
 interface Context {
   waitUntil(promise: Promise<unknown>): void;
@@ -93,6 +97,10 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname.startsWith('/graph/')) {
       return serveGraph(request, env.GRAPH, edgeCache(), (p) => ctx.waitUntil(p));
+    }
+    if (pathname.startsWith('/api/')) {
+      const config = { origin: env.CHAT_ORIGIN ?? '', secret: env.CHAT_ORIGIN_SECRET ?? '' };
+      return proxyChat(request, config, (upstream) => fetch(upstream));
     }
     return env.ASSETS.fetch(request); // safety net; run_worker_first keeps assets off this path
   },

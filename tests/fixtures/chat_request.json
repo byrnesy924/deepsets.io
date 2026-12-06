@@ -1,0 +1,6 @@
+{
+  "clientRequestId": "local-1",
+  "conversationId": null,
+  "messages": [{ "role": "user", "content": "Who is Ben UFO linked to?" }],
+  "context": { "graphVersion": null, "selectedNode": "Ben UFO", "island": null, "filter": null, "path": null }
+}
