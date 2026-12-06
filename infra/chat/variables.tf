@@ -13,6 +13,12 @@ variable "rate_per_day" {
   description = "Questions per visitor per UTC day."
 }
 
+variable "feedback_per_minute" {
+  type        = number
+  default     = 10
+  description = "Thumbs up/down per visitor per minute (its own counter, not the questions')."
+}
+
 variable "daily_cap_usd" {
   type        = number
   default     = 1.00

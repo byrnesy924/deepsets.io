@@ -238,9 +238,9 @@ atomic updates) · SSM SecureString · Worker secrets · edge rate limiting.
 | 4.6 | Drafted 2026-12-06: `src/build_chat_lambda.py` → `build/chat-lambda.zip` (reproducible; arm64, Python 3.13, chat group only; boto3 from the runtime), `infra/chat/lambda.tf` (Lambda Web Adapter layer v30, role, 14-day logs, Function URL + the two public-access statements required since Oct 2025), limits as variables in `infra/chat/variables.tf`; the app reads the origin secret from SSM at start-up and serves `/healthz`. Terraform `infra/chat`: Lambda (packaged per 4.1) + Function URL (`RESPONSE_STREAM`, auth `NONE`, the handler rejects requests without the secret) + role (`ssm:GetParameter` on the origin-secret parameter, `dynamodb:UpdateItem`/`PutItem` on the table; no S3 unless 4.1 adds chat-only data; no LLM access yet: the AI-engineering feature adds either the LLM-key parameter or a Bedrock permission) + log group (14 days) + timeout and memory set explicitly. | [Agent] drafts, [Together] read plan, [You] apply |
 | 4.7 | Pending 2026-12-06: the account's limit is 10 (AWS keeps 10 unreserved, so no reservation is possible); increase to 1000 requested in Service Quotas. Once approved: `terraform -chdir=infra/chat plan`/`apply` sets `max_concurrency` (5, `infra/chat/variables.tf`). Until then the account limit caps the chat at 10. Concurrency ceiling: reserved concurrency (e.g. 5). Accounts may have a quota of 10 with 10 kept unreserved, so request a (free) quota increase first if refused. | [You] |
 | 4.8 | Drafted 2026-12-06: `web/worker/chatProxy.ts` (+ 9 tests); `run_worker_first` gains `/api/*`; the Function URL is a Worker **secret** `CHAT_ORIGIN` (not committed: direct calls would still use up Lambda concurrency), next to `CHAT_ORIGIN_SECRET`; the published build's chat uses `/api/v1`, and `npm run dev -- --mode published` proxies it to local uvicorn. Worker `/api/*` proxy: `run_worker_first` gains `/api/*`; POST (and OPTIONS) only, body size limit, never cached, adds the secret and `X-Client-IP`, strips spoofed copies, streams the body through, aborts the Lambda call when the visitor disconnects. Unit tests like `serveGraph`'s; `wrangler.jsonc` var `CHAT_ORIGIN` = the Function URL. Front end: `VITE_CHAT_URL=/api/v1` in the published build. | [Agent] writes, [Together] review, deployed by CI |
-| 4.9 | Verify through map.deepsets.io with `curl -N`: `meta` within 2 s, pings, `done` at the end; the Function URL called directly returns 403; abort mid-stream and confirm in the logs that the model call stopped (6.6 #7); a stream that stays quiet survives through the Worker; hit the rate limit and see 429 with `Retry-After`. | [Together] |
+| 4.9 | ✅ 2026-12-06: streams through the Worker unbuffered, live output passes the front end's validator, direct Lambda calls refused (403), 429 with `Retry-After` at the 6th question. Disconnect: the app stops the core (checked locally), but Lambda doesn't stop or notify a streaming function when the client leaves (AWS-documented), so the turn completes and is counted; accepted for now, explicit cancel planned (design TODO 11). Fixed on the way: Worker secrets stored with a UTF-8 BOM by a PowerShell pipe (now stripped on both sides; secret rotated). Verify through map.deepsets.io with `curl -N`: `meta` within 2 s, pings, `done` at the end; the Function URL called directly returns 403; abort mid-stream and confirm in the logs that the model call stopped (6.6 #7); a stream that stays quiet survives through the Worker; hit the rate limit and see 429 with `Retry-After`. | [Together] |
 | 4.10 | Spend caps: the daily cap mechanism (the dummy core reports a fixed fake token count, so the cap can be tested without an LLM); trigger `over_budget` with a tiny test cap. The provider's monthly limit is set with the AI-engineering feature. Optional: Cloudflare's free rate-limiting rule on `/api/*` (blocks floods before the Worker or the Lambda). | [You] |
-| 4.11 | Feedback endpoint (6.5), idempotent per `messageId`, through the same proxy. | [Agent], [You] verify the item in DynamoDB |
+| 4.11 | ✅ 2026-12-06 (deployed with `-var=max_concurrency=-1` while the quota is pending): `src/chat/feedback.py` (validation; PutItem `feedback#<messageId>`, replaced on re-send, kept a year, hashed visitor), own rate limit 10/min (`feedback_per_minute`), shared request checks in `app.py`; 12 tests. Feedback endpoint (6.5), idempotent per `messageId`, through the same proxy. | [Agent], [You] verify the item in DynamoDB |
 
 **Check:** the front end's chat works at map.deepsets.io against the deployed Lambda; the back
 end's output passes the front end's event validator; the Function URL refuses direct calls.
@@ -250,21 +250,36 @@ cap it, and why a direct call to the Function URL fails.
 ---
 
 ## Phase 5: Observability and cost review (~$0)
-**Goal:** you hear about failures and spend before they matter.
+**Goal:** you hear about failures and spend before they matter, on both clouds.
+
+**Rewritten 2026-12-06** for the Cloudflare + AWS split. Two sources of signal:
+- **AWS (the chat Lambda):** one structured log line per turn, which also produces two metrics
+  (Embedded Metric Format), and CloudWatch alarms that email you.
+- **End to end, including everything Cloudflare serves:** a scheduled GitHub Actions smoke
+  check (site, graph, chat back end). A failed scheduled run emails you, which covers what
+  Cloudflare's free plan can't alert on (Worker errors, an expired certificate, DNS, R2).
+  Cloudflare's own money is already covered by its budget alert (Phase 2.4).
+
+**Cost:** within free tiers: 10 custom metrics, 10 alarms, 1,000 SNS emails a month,
+unlimited GitHub Actions minutes on a public repo. Logs are kept 14 days.
 
 **Concepts:** structured logs · CloudWatch Logs Insights · metrics and the Embedded Metric
-Format · alarms · SNS topics · cost allocation tags.
+Format · alarms and their periods · SNS topics · synthetic (smoke) checks · cost allocation
+tags.
 
 | # | Step | Who |
 |---|---|---|
-| 5.1 | Structured JSON logs from the chat (request id, tokens, cost, tool timings, stop reason) and the publish script (graphVersion, stability line). | [Agent] |
-| 5.2 | SNS email topic; alarms on Lambda errors, throttles, and daily spend > 80% of the cap. | [Agent] drafts, [You] apply and confirm the email subscription |
-| 5.3 | Trigger each alarm on purpose once. | [Together] |
-| 5.4 | Activate the `project` cost allocation tag in Billing (tags don't appear in Cost Explorer until activated). | [You] |
-| 5.5 | Write a Logs Insights query for "cost and questions per day". | [Together] |
-| 5.6 | Monthly 10-minute cost review: Cost Explorer by service and tag, compare with this plan's estimates. | [You], recurring |
+| 5.1 | Built 2026-12-06: `src/chat/telemetry.py` (EMF line, printed to stdout), `run_turn(on_turn=…)` reports every turn however it ends (fixed on the way: a visitor leaving right after `meta` skipped the harness's cleanup), 7 tests. **One log line per turn** from the harness (JSON, Embedded Metric Format): `messageId`, `graphVersion`, `stopReason`, input/output tokens, cost (micro-$), duration, outcome (done / error / cancelled). No question or answer text, no IP: a debugging aid, kept 14 days (the per-answer analytics records were declined 2026-12-06). The same line yields metrics `Turns` and `CostMicros` in namespace `Deepsets/Chat`. | [Agent] writes + tests, [You] review |
+| 5.2 | ✅ 2026-12-06 (`infra/account/alerts.tf`, `deepsets-alerts`; subscription confirmed, test email received). **Alerts topic** (SNS, email) in `infra/account` (account-wide; other stacks reuse it). Confirm the subscription email. | [Agent] drafts, [You] apply and confirm |
+| 5.3 | ✅ 2026-12-06 applied: `infra/chat/alarms.tf` (errors, failed turns, throttles, spend); a third EMF metric `FailedTurns`, since Lambda's `Errors` can't see turns the app answers with an `error` event. **Chat alarms** in `infra/chat`: Lambda `Errors` > 0 (5 min); `Throttles` > 0 (the concurrency ceiling was hit); daily `CostMicros` > 80% of the cap (a one-day period, so you hear before chat rests). | [Agent] drafts, [Together] read the plan, [You] apply |
+| 5.4 | Drafted 2026-12-06: `.github/workflows/smoke.yml` (every 6 h + manual with `base_url`), Worker route `GET /api/v1/healthz` → Lambda `/healthz` (+2 tests). GitHub disables schedules after 60 days without commits (it warns first). **Smoke check**: `.github/workflows/smoke.yml` every few hours: the site answers with its CSP header, `graph/v1/latest.json` resolves to a graph file, and the chat back end answers through the Worker (a new `GET /api/v1/healthz` passed to the Lambda's `/healthz`: no model call, no quota used). A failure emails you (GitHub notifies on failed scheduled runs; check your notification settings). | [Agent] drafts, [You] merge and watch the first run |
+| 5.5 | **Trigger each alert on purpose once**: an error (a deliberately broken `chat_core` value, applied and reverted), the spend alarm (a test data point via `aws cloudwatch put-metric-data`), throttles (parallel requests above the concurrency ceiling, once 4.7 is done), the smoke check (a run against a wrong URL). | [Together] |
+| 5.6 | **Cost visibility**: activate the `project` cost allocation tag in AWS Billing (tags don't appear in Cost Explorer until activated). Cloudflare: note where Billable Usage and Workers requests per day are shown. | [You] |
+| 5.7 | **Logs Insights query** for "turns and cost per day" (and slowest turns) from the 5.1 log line; saved in the console and in `docs/pipeline_map.md`. | [Together] |
+| 5.8 | **Monthly 10-minute review** (calendar reminder): AWS Cost Explorer by service and tag; Cloudflare Billable Usage and Workers requests (against 100k/day); the month's 👎 feedback (`feedback#` items); compare with this plan's estimates. | [You], recurring |
 
-**Done when:** every alarm has fired once and reached your inbox.
+**Done when:** every alarm and the smoke check have fired once and reached your inbox, and you
+can say where you'd look first for "the chat is down" and for "the chat is costing money".
 
 ---
 

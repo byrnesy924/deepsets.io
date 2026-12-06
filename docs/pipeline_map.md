@@ -14,6 +14,8 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 | Put a new version of the website live | C. Deploy the site | Yes |
 | Undo a graph or a site change (or redo it) | D. Roll back | Yes |
 | Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
+| Put a new version of the chat back end live | F. Deploy the chat Lambda | Yes |
+| Find out why the chat is broken | G. Diagnose a broken chat | No (test requests; each chat turn counts toward your own rate limit) |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
@@ -142,6 +144,19 @@ Rotate with **new, swap, check, delete**, so nothing is ever without a working c
 
 A token found in a log, a commit or a chat: delete it first, then create the new one.
 
+**Piping a secret into a CLI on Windows PowerShell 5.1:** run
+`$OutputEncoding = New-Object System.Text.UTF8Encoding $false` first. Otherwise PowerShell may
+prefix the piped text with an invisible UTF-8 byte-order mark (bytes `EF BB BF`), and the stored
+secret silently differs from the real one (2026-12-06: it broke `CHAT_ORIGIN_SECRET` and
+`CHAT_ORIGIN`; the symptom was an immediate 502 `upstream` from the Worker).
+
+**Rotating the chat origin secret** (shared by the Worker and the Lambda): new value into SSM
+(`aws ssm put-parameter --name /deepsets/chat/origin-secret --type SecureString --value $s
+--overwrite`) and into the Worker (`$s | npx wrangler secret put CHAT_ORIGIN_SECRET`, from `web/`),
+then restart the Lambda, which reads it once at cold start
+(`aws lambda update-function-configuration --function-name deepsets-chat --description "..."`).
+Rate-limit counters restart too (the secret keys the visitor hash): harmless.
+
 **Chat limits** (decided 2026-12-06: 5 questions a minute and 60 a day per visitor, $1 a day for
 all model use). They are environment variables on the chat Lambda, read at start-up by
 `LimitSettings.from_env()` in `src/chat/limits.py` (defaults there):
@@ -150,16 +165,116 @@ all model use). They are environment variables on the chat Lambda, read at start
 |---|---|---|
 | `CHAT_RATE_PER_MINUTE` | 5 | questions per visitor per minute (then 429 with `Retry-After`) |
 | `CHAT_RATE_PER_DAY` | 60 | questions per visitor per UTC day |
+| `CHAT_FEEDBACK_PER_MINUTE` | 10 | thumbs up / down per visitor per minute (own counter) |
 | `CHAT_DAILY_CAP_USD` | 1.00 | all visitors together, per UTC day (then 503 `over_budget`) |
 | `CHAT_PRICE_INPUT_PER_MTOK` / `CHAT_PRICE_OUTPUT_PER_MTOK` | 0.10 / 0.50 | the model's $ per million tokens, to price usage; set to the real model's when one is chosen |
 
 To change one: edit the variable's `default` in `infra/chat/variables.tf` (`rate_per_minute`,
-`rate_per_day`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
+`rate_per_day`, `feedback_per_minute`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
 `max_concurrency`: chats running at once, default 5), then
 `terraform -chdir=infra/chat plan` and `apply`; the next cold start picks it up. Don't change it in the AWS console:
 Terraform would put it back. A "visitor" is a keyed hash of the IP (IPv6: its /64), never the
 IP itself. Today's spend, in micro-dollars:
 `aws dynamodb get-item --table-name deepsets-chat --key '{\"pk\":{\"S\":\"spend#YYYYMMDD\"}}'`.
+
+### F. Deploy the chat Lambda (goes live at once; not automated by CI)
+The chat back end is `src/chat/` (FastAPI) on AWS Lambda, reached only through the Worker's
+`/api/*` proxy. Code, limits and Lambda settings all deploy the same way, from the repo root:
+
+**Preview first:** `uv run pytest tests/test_chat_*.py`, then the local server
+(`$env:CHAT_ORIGIN_SECRET = "dev"; uv run python -m uvicorn src.chat.app:create_default_app
+--factory --port 8000`) and either `curl` with `tests/fixtures/chat_request.json` or the site
+locally (`cd web; npm run dev -- --mode published`, which forwards `/api` to it).
+
+```powershell
+uv run python -m src.build_chat_lambda                 # build/chat-lambda.zip (same code -> same hash)
+terraform -chdir=infra/chat plan "-out=chat.tfplan"    # code change: source_code_hash; limits: environment
+terraform -chdir=infra/chat apply "chat.tfplan"
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+- Until the Lambda concurrency quota is raised (backend build plan 4.7), add
+  `"-var=max_concurrency=-1"` to `plan`, or the apply fails on the reservation.
+- Logs: `aws logs tail /aws/lambda/deepsets-chat --since 30m` (kept 14 days); the Worker side:
+  `cd web; npx wrangler tail --format pretty`.
+- Undo: rebuild from the previous commit (`git checkout <commit> -- src/chat`) and apply again;
+  the zip is reproducible, so it is byte for byte the old package.
+- The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
+  the Function URL changes or the secret is rotated (section E).
+
+### G. Diagnose a broken chat (find which link fails)
+The chain: **browser → Worker (`map.deepsets.io/api/*`) → Lambda Function URL → FastAPI app →
+graph (`/graph/v1/`) + DynamoDB limits**. Test the links in order, from the repo root; the first
+one that fails is where the break is. Set once: `$env:AWS_PROFILE = "bra-admin"`.
+
+**1. Is the site (and the Worker) up?**
+```powershell
+curl.exe -sI https://map.deepsets.io/ | Select-String "HTTP/|content-security-policy"
+```
+`200` + the CSP header: Cloudflare, DNS, the certificate and the Worker's assets are fine.
+
+**2. Is the chat back end reachable through the Worker?** (no model, no quota; the smoke check
+runs this every 6 hours)
+```powershell
+curl.exe -s https://map.deepsets.io/api/v1/healthz       # {"ok":true}
+```
+
+**3. A full turn through the Worker, timed:**
+```powershell
+curl.exe -s -o NUL -w "status %{http_code} after %{time_total}s`n" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+Healthy: `200`, then `meta` … `done`, events arriving as they are produced (not all at once).
+
+**4. Split the chain: the Lambda directly, with the secret** (bypasses the Worker entirely):
+```powershell
+$url = terraform -chdir=infra/chat output -raw function_url
+$s = aws ssm get-parameter --name /deepsets/chat/origin-secret --with-decryption --query Parameter.Value --output text
+curl.exe -N -H "X-Origin-Secret: $s" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" "${url}api/v1/chat"
+Remove-Variable s
+curl.exe -s -o NUL -w "without the secret: %{http_code}`n" -X POST "${url}api/v1/chat"     # 403 = reachable and guarded
+```
+- Step 4 streams but step 3 doesn't: the break is **between the Worker and the Lambda** (step 6).
+- Step 4 fails too: the break is **in the Lambda** (step 5).
+
+**5. The Lambda's side: its logs** (kept 14 days):
+```powershell
+aws logs tail /aws/lambda/deepsets-chat --since 30m                                  # everything
+aws logs tail /aws/lambda/deepsets-chat --since 30m --filter-pattern '"chat_turn"'   # one line per turn (5.1)
+aws lambda get-function --function-name deepsets-chat --query "Configuration.[State,LastUpdateStatus]"
+aws cloudwatch describe-alarms --alarm-name-prefix deepsets-chat --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+```
+Look for `Traceback`, `ModuleNotFoundError` (a bad `CHAT_CORE` or package), `no graph available`
+(the graph fetch failed), `couldn't record chat spend` (DynamoDB). Fix the code or setting and
+redeploy (section F), or rebuild the previous commit to undo.
+
+**6. The Worker's side: its secrets and its log**
+```powershell
+cd web; npx wrangler secret list; cd ..      # CHAT_ORIGIN and CHAT_ORIGIN_SECRET must both be listed
+```
+Watch the Worker while you repeat step 3 in another terminal. **Its warnings can print header
+values, the secret included**, so filter the output and never paste it anywhere unredacted:
+```powershell
+cd web; npx wrangler tail --format pretty | ForEach-Object { ($_ -replace '[0-9a-fA-F]{32,}', '<redacted>') -replace 'raw bytes: "[^"]*"', 'raw bytes: <redacted>' }
+```
+`chat proxy: request to <host> failed: …` names the host the Worker tried: if it isn't
+`<id>.lambda-url.eu-west-2.on.aws`, re-set `CHAT_ORIGIN` **by pasting it at the prompt**
+(`npx wrangler secret put CHAT_ORIGIN`, value from
+`terraform -chdir=infra/chat output -raw function_url`).
+
+**What each symptom means**
+
+| Symptom (site or step 3) | Where | Fix |
+|---|---|---|
+| `502` "The chat service didn't answer." in **under a second** | Worker can't send to the Lambda: bad `CHAT_ORIGIN`, or a secret with a hidden BOM (section E) | Step 6: re-set the secret(s) by pasting; rotate if a secret was printed |
+| `502` "Chat is not configured." | A Worker secret is missing | `npx wrangler secret put CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` |
+| `403` through the site | The Worker's secret ≠ the Lambda's (SSM) | Rotate both (section E), restart the Lambda |
+| `502`/`500` from step 4 too | The Lambda itself | Step 5 (logs), then redeploy or undo (section F) |
+| `502` "The map data couldn't be loaded." | The Lambda can't read the live graph | `curl.exe -s https://map.deepsets.io/graph/v1/latest.json`; publish or roll back the graph (B, D) |
+| `429` with `Retry-After` | Per-visitor limit (5/min, 60/day) | Wait; limits in section E |
+| `503` `over_budget` / "Chat is resting for today." | The daily cap was reached | Today's spend: section E; it resets at midnight UTC |
+| Answer arrives all at once at the end | Something is buffering the stream | Compare step 3 with step 4 to see which side buffers |
+| The chat answers with canned example replies | The site was built without `--mode published` (mock chat) | Redeploy the site (section C) |
+| An `ALARM` email (`deepsets-chat-*`) or a failed `smoke` run | The alarm's description, or the failed step, names the failure | Start at step 5 (alarm) or the matching step above (smoke) |
 
 ### Step by step (same code; useful when one step needs a rerun or a flag)
 | Step | Command | Check |

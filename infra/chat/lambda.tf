@@ -99,6 +99,7 @@ resource "aws_lambda_function" "chat" {
       CHAT_GRAPH_BASE_URL           = "https://map.deepsets.io/graph/v1/"
       CHAT_RATE_PER_MINUTE          = tostring(var.rate_per_minute)
       CHAT_RATE_PER_DAY             = tostring(var.rate_per_day)
+      CHAT_FEEDBACK_PER_MINUTE      = tostring(var.feedback_per_minute)
       CHAT_DAILY_CAP_USD            = tostring(var.daily_cap_usd)
       CHAT_PRICE_INPUT_PER_MTOK     = tostring(var.price_input_per_mtok)
       CHAT_PRICE_OUTPUT_PER_MTOK    = tostring(var.price_output_per_mtok)
