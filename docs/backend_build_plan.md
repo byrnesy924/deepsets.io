@@ -250,21 +250,36 @@ cap it, and why a direct call to the Function URL fails.
 ---
 
 ## Phase 5: Observability and cost review (~$0)
-**Goal:** you hear about failures and spend before they matter.
+**Goal:** you hear about failures and spend before they matter, on both clouds.
+
+**Rewritten 2026-12-06** for the Cloudflare + AWS split. Two sources of signal:
+- **AWS (the chat Lambda):** one structured log line per turn, which also produces two metrics
+  (Embedded Metric Format), and CloudWatch alarms that email you.
+- **End to end, including everything Cloudflare serves:** a scheduled GitHub Actions smoke
+  check (site, graph, chat back end). A failed scheduled run emails you, which covers what
+  Cloudflare's free plan can't alert on (Worker errors, an expired certificate, DNS, R2).
+  Cloudflare's own money is already covered by its budget alert (Phase 2.4).
+
+**Cost:** within free tiers: 10 custom metrics, 10 alarms, 1,000 SNS emails a month,
+unlimited GitHub Actions minutes on a public repo. Logs are kept 14 days.
 
 **Concepts:** structured logs · CloudWatch Logs Insights · metrics and the Embedded Metric
-Format · alarms · SNS topics · cost allocation tags.
+Format · alarms and their periods · SNS topics · synthetic (smoke) checks · cost allocation
+tags.
 
 | # | Step | Who |
 |---|---|---|
-| 5.1 | Structured JSON logs from the chat (request id, tokens, cost, tool timings, stop reason) and the publish script (graphVersion, stability line). | [Agent] |
-| 5.2 | SNS email topic; alarms on Lambda errors, throttles, and daily spend > 80% of the cap. | [Agent] drafts, [You] apply and confirm the email subscription |
-| 5.3 | Trigger each alarm on purpose once. | [Together] |
-| 5.4 | Activate the `project` cost allocation tag in Billing (tags don't appear in Cost Explorer until activated). | [You] |
-| 5.5 | Write a Logs Insights query for "cost and questions per day". | [Together] |
-| 5.6 | Monthly 10-minute cost review: Cost Explorer by service and tag, compare with this plan's estimates. | [You], recurring |
+| 5.1 | Built 2026-12-06: `src/chat/telemetry.py` (EMF line, printed to stdout), `run_turn(on_turn=…)` reports every turn however it ends (fixed on the way: a visitor leaving right after `meta` skipped the harness's cleanup), 7 tests. **One log line per turn** from the harness (JSON, Embedded Metric Format): `messageId`, `graphVersion`, `stopReason`, input/output tokens, cost (micro-$), duration, outcome (done / error / cancelled). No question or answer text, no IP: a debugging aid, kept 14 days (the per-answer analytics records were declined 2026-12-06). The same line yields metrics `Turns` and `CostMicros` in namespace `Deepsets/Chat`. | [Agent] writes + tests, [You] review |
+| 5.2 | ✅ 2026-12-06 (`infra/account/alerts.tf`, `deepsets-alerts`; subscription confirmed, test email received). **Alerts topic** (SNS, email) in `infra/account` (account-wide; other stacks reuse it). Confirm the subscription email. | [Agent] drafts, [You] apply and confirm |
+| 5.3 | ✅ 2026-12-06 applied: `infra/chat/alarms.tf` (errors, failed turns, throttles, spend); a third EMF metric `FailedTurns`, since Lambda's `Errors` can't see turns the app answers with an `error` event. **Chat alarms** in `infra/chat`: Lambda `Errors` > 0 (5 min); `Throttles` > 0 (the concurrency ceiling was hit); daily `CostMicros` > 80% of the cap (a one-day period, so you hear before chat rests). | [Agent] drafts, [Together] read the plan, [You] apply |
+| 5.4 | Drafted 2026-12-06: `.github/workflows/smoke.yml` (every 6 h + manual with `base_url`), Worker route `GET /api/v1/healthz` → Lambda `/healthz` (+2 tests). GitHub disables schedules after 60 days without commits (it warns first). **Smoke check**: `.github/workflows/smoke.yml` every few hours: the site answers with its CSP header, `graph/v1/latest.json` resolves to a graph file, and the chat back end answers through the Worker (a new `GET /api/v1/healthz` passed to the Lambda's `/healthz`: no model call, no quota used). A failure emails you (GitHub notifies on failed scheduled runs; check your notification settings). | [Agent] drafts, [You] merge and watch the first run |
+| 5.5 | **Trigger each alert on purpose once**: an error (a deliberately broken `chat_core` value, applied and reverted), the spend alarm (a test data point via `aws cloudwatch put-metric-data`), throttles (parallel requests above the concurrency ceiling, once 4.7 is done), the smoke check (a run against a wrong URL). | [Together] |
+| 5.6 | **Cost visibility**: activate the `project` cost allocation tag in AWS Billing (tags don't appear in Cost Explorer until activated). Cloudflare: note where Billable Usage and Workers requests per day are shown. | [You] |
+| 5.7 | **Logs Insights query** for "turns and cost per day" (and slowest turns) from the 5.1 log line; saved in the console and in `docs/pipeline_map.md`. | [Together] |
+| 5.8 | **Monthly 10-minute review** (calendar reminder): AWS Cost Explorer by service and tag; Cloudflare Billable Usage and Workers requests (against 100k/day); the month's 👎 feedback (`feedback#` items); compare with this plan's estimates. | [You], recurring |
 
-**Done when:** every alarm has fired once and reached your inbox.
+**Done when:** every alarm and the smoke check have fired once and reached your inbox, and you
+can say where you'd look first for "the chat is down" and for "the chat is costing money".
 
 ---
 

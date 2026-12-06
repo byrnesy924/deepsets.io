@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from src.chat.app import MAX_BODY_BYTES, create_app
 from src.chat.events import Delta, Finish, Status, Usage
-from src.chat.limits import client_key
+from src.chat.limits import LimitSettings, client_key
 from src.chat.request import RequestError
 from tests.chat_helpers import ScriptedCore, events, sample_graph
 
@@ -86,6 +86,7 @@ class FakeLimits:
 
     def __init__(self, refuse: RequestError | None = None):
         self.refuse = refuse
+        self.settings = LimitSettings()  # the app prices each turn's log line with these
         self.clients, self.recorded = [], []
 
     def check_budget(self):
@@ -125,6 +126,13 @@ def test_over_budget_is_503():
     refusal = RequestError("over_budget", 503, "Chat is resting for today.")
     response = post(limited_client(FakeLimits(refusal)), BODY)
     assert (response.status_code, response.json()["error"]["code"]) == (503, "over_budget")
+
+
+def test_each_turn_prints_one_emf_line(capsys):
+    post(limited_client(FakeLimits()), BODY)
+    lines = [line for line in capsys.readouterr().out.splitlines() if '"chat_turn"' in line]
+    [record] = [json.loads(line) for line in lines]
+    assert (record["outcome"], record["inputTokens"], record["CostMicros"]) == ("done", 42, 26)
 
 
 def test_an_empty_secret_is_refused_at_startup():

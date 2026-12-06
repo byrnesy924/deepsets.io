@@ -34,6 +34,7 @@ from src.chat.graph import DEFAULT_BASE_URL, GraphLoader
 from src.chat.harness import PING_SECONDS, run_turn
 from src.chat.limits import DynamoLimits, LimitSettings, client_key
 from src.chat.request import RequestError, parse_turn
+from src.chat.telemetry import TurnSummary, print_turn
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +71,13 @@ def create_app(
             await asyncio.to_thread(limits.record_usage, usage)
         except Exception:  # the answer was delivered; a missed record only under-counts
             log.exception("couldn't record chat spend")
+
+    prices = limits.settings if limits is not None else LimitSettings()
+
+    def log_turn(summary: TurnSummary) -> None:
+        """One EMF line per turn (5.1), priced like the spend cap prices it."""
+        cost = prices.cost_usd_micros(summary.usage) if summary.usage else 0
+        print_turn(summary, cost)
 
     async def read_json(request: Request) -> object:
         """The checks every endpoint shares: the Worker's secret, size, JSON. Raises."""
@@ -134,6 +142,7 @@ def create_app(
                 graph,
                 ping_seconds=ping_seconds,
                 on_usage=record_usage if limits is not None else None,
+                on_turn=log_turn,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
