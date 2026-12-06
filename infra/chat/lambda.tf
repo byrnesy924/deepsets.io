@@ -38,6 +38,10 @@ data "aws_iam_policy_document" "assume" {
 resource "aws_iam_role" "chat" {
   name               = local.name
   assume_role_policy = data.aws_iam_policy_document.assume.json
+  # The ceiling (infra/account/github_chat_deployer.tf): CI may edit this role's inline policy
+  # below, but the Lambda can never do more than the boundary allows. Attached by a local apply;
+  # CI is denied changing or removing it.
+  permissions_boundary = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${local.name}-boundary"
 }
 
 data "aws_iam_policy_document" "chat" {

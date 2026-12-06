@@ -201,9 +201,19 @@ Terraform would put it back. A "visitor" is a keyed hash of the IP (IPv6: its /6
 IP itself. Today's spend, in micro-dollars:
 `aws dynamodb get-item --table-name deepsets-chat --key '{\"pk\":{\"S\":\"spend#YYYYMMDD\"}}'`.
 
-### F. Deploy the chat Lambda (goes live at once; not automated by CI)
+### F. Deploy the chat Lambda (goes live at once)
 The chat back end is `src/chat/` (FastAPI) on AWS Lambda, reached only through the Worker's
-`/api/*` proxy. Code, limits and Lambda settings all deploy the same way, from the repo root:
+`/api/*` proxy.
+
+**Normal way: GitHub.** Merge a pull request into `main` that touches the chat (`src/chat/`,
+`infra/chat/`, `pyproject.toml`/`uv.lock`, ...). `.github/workflows/chat.yml` runs the chat tests,
+`terraform fmt`/`validate`, then builds the package, `terraform plan` (shown in the run's
+Summary) and `apply` on `infra/chat`, and checks a turn through the site. Code, limits
+(`infra/chat/variables.tf`), alarms and queries all deploy this way. Pull requests run the
+checks only. CI's role can't change the chat Lambda's permissions boundary: widening what the
+Lambda may do (e.g. LLM access) is a local apply of `infra/account` first.
+
+**Laptop way** (the fallback, and for `infra/account` changes), from the repo root:
 
 **Preview first:** `uv run pytest tests/test_chat_*.py`, then the local server
 (`$env:CHAT_ORIGIN_SECRET = "dev"; uv run python -m uvicorn src.chat.app:create_default_app
@@ -216,8 +226,8 @@ terraform -chdir=infra/chat plan "-out=chat.tfplan"    # code change: source_cod
 terraform -chdir=infra/chat apply "chat.tfplan"
 curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
 ```
-- Until the Lambda concurrency quota is raised (backend build plan 4.7), add
-  `"-var=max_concurrency=-1"` to `plan`, or the apply fails on the reservation.
+- `max_concurrency` defaults to `-1` (no reservation) until the Lambda concurrency quota is
+  raised (backend build plan 4.7); then set it to 5 in `infra/chat/variables.tf` and merge.
 - **Is the live Lambda the code in the repo?** Build, then plan: `No changes` means yes (the zip
   is reproducible, so the same code gives the same `source_code_hash`). A `source_code_hash`
   change with no code change means an earlier apply used a stale zip (e.g. code edited, apply run

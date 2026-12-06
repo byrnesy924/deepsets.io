@@ -38,8 +38,10 @@ variable "price_output_per_mtok" {
 }
 
 variable "max_concurrency" {
-  type        = number
-  default     = 5
+  type = number
+  # -1 = no reservation (the account-wide limit of 10 caps it meanwhile). Set to 5 once the
+  # Lambda concurrency quota increase is approved (backend build plan 4.7), then merge: CI applies.
+  default     = -1
   description = "Chats running at once (reserved concurrency). More are throttled before any code runs; also bounds how far the daily cap can be overshot."
 }
 
