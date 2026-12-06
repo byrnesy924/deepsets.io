@@ -38,6 +38,10 @@ data "aws_iam_policy_document" "assume" {
 resource "aws_iam_role" "chat" {
   name               = local.name
   assume_role_policy = data.aws_iam_policy_document.assume.json
+  # The ceiling (infra/account/github_chat_deployer.tf): CI may edit this role's inline policy
+  # below, but the Lambda can never do more than the boundary allows. Attached by a local apply;
+  # CI is denied changing or removing it.
+  permissions_boundary = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${local.name}-boundary"
 }
 
 data "aws_iam_policy_document" "chat" {
@@ -89,20 +93,20 @@ resource "aws_lambda_function" "chat" {
 
   environment {
     variables = {
-      AWS_LAMBDA_EXEC_WRAPPER       = "/opt/bootstrap"  # hand start-up to the web adapter
-      AWS_LWA_INVOKE_MODE           = "response_stream" # stream, don't buffer the response
-      AWS_LWA_PORT                  = "8080"
-      AWS_LWA_READINESS_CHECK_PATH  = "/healthz"
-      CHAT_CORE                     = var.chat_core
-      CHAT_TABLE                    = aws_dynamodb_table.chat.name
-      CHAT_ORIGIN_SECRET_PARAM      = var.origin_secret_parameter
-      CHAT_GRAPH_BASE_URL           = "https://map.deepsets.io/graph/v1/"
-      CHAT_RATE_PER_MINUTE          = tostring(var.rate_per_minute)
-      CHAT_RATE_PER_DAY             = tostring(var.rate_per_day)
-      CHAT_FEEDBACK_PER_MINUTE      = tostring(var.feedback_per_minute)
-      CHAT_DAILY_CAP_USD            = tostring(var.daily_cap_usd)
-      CHAT_PRICE_INPUT_PER_MTOK     = tostring(var.price_input_per_mtok)
-      CHAT_PRICE_OUTPUT_PER_MTOK    = tostring(var.price_output_per_mtok)
+      AWS_LAMBDA_EXEC_WRAPPER      = "/opt/bootstrap"  # hand start-up to the web adapter
+      AWS_LWA_INVOKE_MODE          = "response_stream" # stream, don't buffer the response
+      AWS_LWA_PORT                 = "8080"
+      AWS_LWA_READINESS_CHECK_PATH = "/healthz"
+      CHAT_CORE                    = var.chat_core
+      CHAT_TABLE                   = aws_dynamodb_table.chat.name
+      CHAT_ORIGIN_SECRET_PARAM     = var.origin_secret_parameter
+      CHAT_GRAPH_BASE_URL          = "https://map.deepsets.io/graph/v1/"
+      CHAT_RATE_PER_MINUTE         = tostring(var.rate_per_minute)
+      CHAT_RATE_PER_DAY            = tostring(var.rate_per_day)
+      CHAT_FEEDBACK_PER_MINUTE     = tostring(var.feedback_per_minute)
+      CHAT_DAILY_CAP_USD           = tostring(var.daily_cap_usd)
+      CHAT_PRICE_INPUT_PER_MTOK    = tostring(var.price_input_per_mtok)
+      CHAT_PRICE_OUTPUT_PER_MTOK   = tostring(var.price_output_per_mtok)
     }
   }
 

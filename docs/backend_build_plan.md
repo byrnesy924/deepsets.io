@@ -241,6 +241,7 @@ atomic updates) · SSM SecureString · Worker secrets · edge rate limiting.
 | 4.9 | ✅ 2026-12-06: streams through the Worker unbuffered, live output passes the front end's validator, direct Lambda calls refused (403), 429 with `Retry-After` at the 6th question. Disconnect: the app stops the core (checked locally), but Lambda doesn't stop or notify a streaming function when the client leaves (AWS-documented), so the turn completes and is counted; accepted for now, explicit cancel planned (design TODO 11). Fixed on the way: Worker secrets stored with a UTF-8 BOM by a PowerShell pipe (now stripped on both sides; secret rotated). Verify through map.deepsets.io with `curl -N`: `meta` within 2 s, pings, `done` at the end; the Function URL called directly returns 403; abort mid-stream and confirm in the logs that the model call stopped (6.6 #7); a stream that stays quiet survives through the Worker; hit the rate limit and see 429 with `Retry-After`. | [Together] |
 | 4.10 | Spend caps: the daily cap mechanism (the dummy core reports a fixed fake token count, so the cap can be tested without an LLM); trigger `over_budget` with a tiny test cap. The provider's monthly limit is set with the AI-engineering feature. Optional: Cloudflare's free rate-limiting rule on `/api/*` (blocks floods before the Worker or the Lambda). | [You] |
 | 4.11 | ✅ 2026-12-06 (deployed with `-var=max_concurrency=-1` while the quota is pending): `src/chat/feedback.py` (validation; PutItem `feedback#<messageId>`, replaced on re-send, kept a year, hashed visitor), own rate limit 10/min (`feedback_per_minute`), shared request checks in `app.py`; 12 tests. Feedback endpoint (6.5), idempotent per `messageId`, through the same proxy. | [Agent], [You] verify the item in DynamoDB |
+| 4.12 | Added 2026-12-06: **the chat deploys from CI** (`.github/workflows/chat.yml`: tests + `terraform validate` on PRs; build, `plan`, `apply` on `infra/chat`, and a turn through the site on merge to `main`). Role `deepsets-chat-deployer` (OIDC, `infra/account/github_chat_deployer.tf`) manages only the chat stack; the chat Lambda's role wears the **permissions boundary** `deepsets-chat-boundary`, which CI is denied changing, so a compromised workflow can't give the Lambda more power. `max_concurrency` defaults to `-1` until the quota (4.7). | [Agent] drafts, [Together] read every statement, [You] apply `infra/account` then `infra/chat` locally once, set GitHub variables |
 
 **Check:** the front end's chat works at map.deepsets.io against the deployed Lambda; the back
 end's output passes the front end's event validator; the Function URL refuses direct calls.
@@ -272,11 +273,11 @@ tags.
 | 5.1 | Built 2026-12-06: `src/chat/telemetry.py` (EMF line, printed to stdout), `run_turn(on_turn=…)` reports every turn however it ends (fixed on the way: a visitor leaving right after `meta` skipped the harness's cleanup), 7 tests. **One log line per turn** from the harness (JSON, Embedded Metric Format): `messageId`, `graphVersion`, `stopReason`, input/output tokens, cost (micro-$), duration, outcome (done / error / cancelled). No question or answer text, no IP: a debugging aid, kept 14 days (the per-answer analytics records were declined 2026-12-06). The same line yields metrics `Turns` and `CostMicros` in namespace `Deepsets/Chat`. | [Agent] writes + tests, [You] review |
 | 5.2 | ✅ 2026-12-06 (`infra/account/alerts.tf`, `deepsets-alerts`; subscription confirmed, test email received). **Alerts topic** (SNS, email) in `infra/account` (account-wide; other stacks reuse it). Confirm the subscription email. | [Agent] drafts, [You] apply and confirm |
 | 5.3 | ✅ 2026-12-06 applied: `infra/chat/alarms.tf` (errors, failed turns, throttles, spend); a third EMF metric `FailedTurns`, since Lambda's `Errors` can't see turns the app answers with an `error` event. **Chat alarms** in `infra/chat`: Lambda `Errors` > 0 (5 min); `Throttles` > 0 (the concurrency ceiling was hit); daily `CostMicros` > 80% of the cap (a one-day period, so you hear before chat rests). | [Agent] drafts, [Together] read the plan, [You] apply |
-| 5.4 | Drafted 2026-12-06: `.github/workflows/smoke.yml` (every 6 h + manual with `base_url`), Worker route `GET /api/v1/healthz` → Lambda `/healthz` (+2 tests). GitHub disables schedules after 60 days without commits (it warns first). **Smoke check**: `.github/workflows/smoke.yml` every few hours: the site answers with its CSP header, `graph/v1/latest.json` resolves to a graph file, and the chat back end answers through the Worker (a new `GET /api/v1/healthz` passed to the Lambda's `/healthz`: no model call, no quota used). A failure emails you (GitHub notifies on failed scheduled runs; check your notification settings). | [Agent] drafts, [You] merge and watch the first run |
-| 5.5 | **Trigger each alert on purpose once**: an error (a deliberately broken `chat_core` value, applied and reverted), the spend alarm (a test data point via `aws cloudwatch put-metric-data`), throttles (parallel requests above the concurrency ceiling, once 4.7 is done), the smoke check (a run against a wrong URL). | [Together] |
-| 5.6 | **Cost visibility**: activate the `project` cost allocation tag in AWS Billing (tags don't appear in Cost Explorer until activated). Cloudflare: note where Billable Usage and Workers requests per day are shown. | [You] |
-| 5.7 | **Logs Insights query** for "turns and cost per day" (and slowest turns) from the 5.1 log line; saved in the console and in `docs/pipeline_map.md`. | [Together] |
-| 5.8 | **Monthly 10-minute review** (calendar reminder): AWS Cost Explorer by service and tag; Cloudflare Billable Usage and Workers requests (against 100k/day); the month's 👎 feedback (`feedback#` items); compare with this plan's estimates. | [You], recurring |
+| 5.4 | ✅ Built 2026-12-06: `.github/workflows/smoke.yml` (every 6 h + manual with `base_url`), Worker route `GET /api/v1/healthz` → Lambda `/healthz` (+2 tests). GitHub disables schedules after 60 days without commits (it warns first). **Smoke check**: `.github/workflows/smoke.yml` every few hours: the site answers with its CSP header, `graph/v1/latest.json` resolves to a graph file, and the chat back end answers through the Worker (a new `GET /api/v1/healthz` passed to the Lambda's `/healthz`: no model call, no quota used). A failure emails you (GitHub notifies on failed scheduled runs; check your notification settings). | [Agent] drafts, [You] merge and watch the first run |
+| 5.5 | ✅ 2026-12-06: smoke failure email; all 4 alarms delivered (forced ALARM + OK); a real `Errors` alarm from a broken `CHAT_CORE`, then fixed (warm instances kept answering 200 meanwhile: check logs, not one curl). `failed-turns` and `throttles` get real tests with the AI core and the concurrency quota. **Trigger each alert on purpose once**: an error (a deliberately broken `chat_core` value, applied and reverted), the spend alarm (a test data point via `aws cloudwatch put-metric-data`), throttles (parallel requests above the concurrency ceiling, once 4.7 is done), the smoke check (a run against a wrong URL). | [Together] |
+| 5.6 | ✅ 2026-12-06: `infra/account/cost.tf` activates the `project` and `stack` cost allocation tags (Cost Explorer: group by `stack`); Cloudflare usage pages noted. **Cost visibility**: activate the `project` cost allocation tag in AWS Billing (tags don't appear in Cost Explorer until activated). Cloudflare: note where Billable Usage and Workers requests per day are shown. | [You] |
+| 5.7 | ✅ 2026-12-06: four saved queries in `infra/chat/queries.tf` (turns and cost per day, slowest turns, failed turns, errors and tracebacks); linked from runbook section G. **Logs Insights query** for "turns and cost per day" (and slowest turns) from the 5.1 log line; saved in the console and in `docs/pipeline_map.md`. | [Together] |
+| 5.8 | ✅ 2026-12-06: checklist in `docs/pipeline_map.md` section E ("Monthly: the 10-minute review"); calendar reminder set by you. **Monthly 10-minute review** (calendar reminder): AWS Cost Explorer by service and tag; Cloudflare Billable Usage and Workers requests (against 100k/day); the month's 👎 feedback (`feedback#` items); compare with this plan's estimates. | [You], recurring |
 
 **Done when:** every alarm and the smoke check have fired once and reached your inbox, and you
 can say where you'd look first for "the chat is down" and for "the chat is costing money".
@@ -295,18 +296,85 @@ can say where you'd look first for "the chat is down" and for "the chat is costi
 ---
 
 ## Teardown
-`terraform destroy` in `infra/prod/` removes everything except what is protected on purpose:
-the private bucket (`prevent_destroy`, holds the irreplaceable layout state) and the state
-bucket in `infra/bootstrap/`. To remove those too: download `web-state/`, lift the guard, empty
-the buckets, destroy. SSM parameter values set by hand are deleted by hand.
+Rewritten 2026-12-06 for the real layout: six Terraform stacks across two clouds, plus things
+outside Terraform (the Worker, secrets, tokens, GitHub settings). **First, do you need to?** Idle,
+everything here costs about $0 a month; a teardown is for leaving the project, not for saving
+money. Taking only the chat or only the site offline is steps 1 or 2 alone.
+
+**Order matters**: tear down in reverse order of dependence (chat → site → edge → pipeline →
+account → bootstrap), and **stop the automation first**, or the next merge into `main` rebuilds
+what you just removed. Run everything from the repo root with `$env:AWS_PROFILE = "bra-admin"`.
+
+**0. Stop the automation, keep a copy of what can't be rebuilt**
+- GitHub → Actions: **Disable workflow** on `web`, `chat`, `publish-graph` and `smoke`.
+- Copy what you want to keep:
+  `aws s3 sync s3://$(terraform -chdir=infra/pipeline output -raw private_bucket) ./teardown-backup/private`
+  (silver runs, layout states, manifests) and the chat feedback:
+  `aws dynamodb scan --table-name deepsets-chat --filter-expression "begins_with(pk, :f)" --expression-attribute-values '{\":f\":{\"S\":\"feedback#\"}}' > teardown-backup/feedback.json`.
+
+**1. The chat (`infra/chat`)**
+- The table has deletion protection on purpose: set `deletion_protection_enabled = false` in
+  `infra/chat/main.tf`, `plan` + `apply`, then
+  `terraform -chdir=infra/chat destroy "-var=max_concurrency=-1"`.
+  Removes: Lambda, Function URL, role, log group, table, alarms, saved queries.
+- Locally, not from CI (CI's role can't delete the function or the role, on purpose).
+- By hand (never in Terraform): `aws ssm delete-parameter --name /deepsets/chat/origin-secret`;
+  in `web/`: `npx wrangler secret delete CHAT_ORIGIN` and `... CHAT_ORIGIN_SECRET`.
+
+**2. The site (the Worker, deployed by wrangler, not Terraform)**
+- In `web/`: `npx wrangler delete` removes the Worker, its assets, and the `map.deepsets.io` route
+  and DNS record. The site is offline from here.
+
+**3. The edge (`infra/edge`, Cloudflare)**
+- The R2 bucket must be empty before it can be deleted:
+  `aws s3 rm s3://boiler-room-graph --recursive --profile r2 --endpoint-url $(terraform -chdir=infra/edge output -raw r2_endpoint)`.
+- The zone has `prevent_destroy` (deleting it takes all of `deepsets.io` offline). To keep the
+  domain on Cloudflare: `terraform -chdir=infra/edge state rm cloudflare_zone.deepsets` (Terraform
+  forgets it, Cloudflare keeps it), then destroy. To leave Cloudflare entirely: first set the
+  nameservers back to Porkbun's (Porkbun → Domain Management → Authoritative Nameservers), then
+  lift the guard and destroy, or delete the zone in the dashboard. Zone settings set by hand go
+  with the zone.
+- Needs `CLOUDFLARE_API_TOKEN` (the `terraform-edge` token).
+
+**4. The pipeline (`infra/pipeline`)**
+- Removes the publisher role (CI publishing stops working) and the private bucket. The bucket has
+  `prevent_destroy` and **versioning**: empty it including every old version (the S3 console's
+  **Empty** button does both), then lift the guard (`prevent_destroy = false`) and destroy. Only
+  after step 0's backup.
+
+**5. The account (`infra/account`)**
+- Removes the alerts topic, the GitHub OIDC provider (every GitHub → AWS login stops) and the
+  cost allocation tags. **Keep the budgets**: free, and the reason you'd hear about anything left
+  running. Leaving the budgets in place: `terraform -chdir=infra/account state rm` the two
+  `aws_budgets_budget` resources first, then destroy.
+
+**6. Credentials and settings outside Terraform**
+- Cloudflare: delete the API tokens `terraform-edge`, `ci-deploy-site`, and the R2 tokens
+  `publish-graph`, `ci-publish-graph`. Remove the `[r2]` profile from `~/.aws/credentials`.
+- GitHub: Settings → Environments → delete `production` (its secrets and variables go with it).
+- The concurrency quota request and the Cloudflare account itself cost nothing: leave them.
+
+**7. Last, the state bucket (`infra/bootstrap`)**
+- Every other stack's state lives in it, so it goes last, and only when nothing else is left.
+  Follow its file header: move its own state back to local (comment out the backend block,
+  `init -migrate-state`), empty the bucket including old versions, set `prevent_destroy = false`,
+  then `terraform -chdir=infra/bootstrap destroy`.
+
+**8. Check nothing is left**
+```powershell
+"eu-west-2","us-east-1" | ForEach-Object { aws resourcegroupstaggingapi get-resources --region $_ --tag-filters Key=project,Values=boiler-room-analytics --query "ResourceTagMappingList[].ResourceARN" }
+```
+Expect empty lists (budgets aren't listed by this API). AWS Cost Explorer should show $0 within a
+few days, and Cloudflare's Billable Usage $0.
 
 ## Decisions
 | Decision | Options | Recommendation | Status |
 |---|---|---|---|
 | IaC tool (0.5) | Terraform, CDK | Terraform | **decided 2026-11-26: Terraform** |
-| Home region (0.2) | `eu-west-2`, `us-east-1` | nearest region | **decided 2026-11-29: `eu-west-2` (London)**; a `us-east-1` provider alias for the CloudFront ACM certificate and billing alarms |
+| Home region (0.2) | `eu-west-2`, `us-east-1` | nearest region | **decided 2026-11-29: `eu-west-2` (London)**; a `us-east-1` provider alias only for Cost Explorer (`infra/account/cost.tf`) |
 | Chat language (4.1) | TypeScript, Python + Web Adapter | TypeScript | **decided 2026-11-26: Python** (owner has shipped Lambda response streaming in Python before) |
-| Custom domain (2.7) | yes, no | later | open |
+| Custom domain (2.7) | yes, no | later | **decided 2026-11-30: `map.deepsets.io`** (Cloudflare DNS since 2026-12-02) |
+| Hosting (2) | CloudFront, Cloudflare | CloudFront | **decided 2026-12-02: Cloudflare** (AWS wouldn't verify the account for CloudFront) |
 
 ## Learning log
 One entry per phase, in your own words: what we built, why, and one thing that surprised you.
@@ -353,3 +421,8 @@ Phase 3:
 Phase 4:
 - Put a secret in Cloudfront that workers use to access AWS and initate the lambda; 403 on any other request
 - Used FastAPI for response streaming lambda --> see chat documentation and folder
+
+Phase 5:
+- Billing and observability, plus health of the website
+- When chat fails, see section G of pipeline_map.md (contains command to diagnose each step in the chain)
+- When website goes live / is integrating or want to update graph or infrastructure, also use pipeline_map.md

@@ -1,0 +1,133 @@
+# The chat back end: checks on every PR; on merge to main, `terraform apply` on infra/chat
+# (code, limits, alarms, queries: everything in that stack), then a check through the site.
+# Replaces the manual runbook section F (docs/pipeline_map.md), which stays as the fallback.
+#
+# AWS access: OIDC as `deepsets-chat-deployer` (infra/account/github_chat_deployer.tf), only in
+# the `production` environment (main only). It can change the chat stack's resources but never
+# the chat role's permissions boundary, other roles, or other stacks.
+#
+# Setup (once): repository variable TF_VERSION = your local `terraform version` (e.g. 1.14.0);
+# production environment variables AWS_CHAT_DEPLOYER_ROLE_ARN and TF_STATE_BUCKET.
+name: chat
+
+on:
+  push:
+    branches: [main]
+    paths: # keep in step with pull_request below
+      - 'src/chat/**'
+      - 'src/graph_contract.py'
+      - 'src/build_chat_lambda.py'
+      - 'tests/test_chat_*.py'
+      - 'tests/chat_helpers.py'
+      - 'tests/fixtures/chat_request.json'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'infra/chat/**'
+      - '.github/workflows/chat.yml'
+  pull_request:
+    paths:
+      - 'src/chat/**'
+      - 'src/graph_contract.py'
+      - 'src/build_chat_lambda.py'
+      - 'tests/test_chat_*.py'
+      - 'tests/chat_helpers.py'
+      - 'tests/fixtures/chat_request.json'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'infra/chat/**'
+      - '.github/workflows/chat.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_IN_AUTOMATION: 'true' # terraform prints CI-friendly output
+  TF_INPUT: 'false' # never wait for input
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check src/chat src/build_chat_lambda.py tests/test_chat_*.py tests/chat_helpers.py
+      - name: Chat tests
+        run: uv run pytest tests/test_chat_*.py
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION || 'latest' }}
+          terraform_wrapper: false
+      - name: Terraform format and validate (no AWS access)
+        run: |
+          terraform fmt -check -recursive infra/chat
+          terraform -chdir=infra/chat init -backend=false
+          terraform -chdir=infra/chat validate
+
+  deploy:
+    needs: checks
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: https://map.deepsets.io
+    # One deploy at a time; a newer merge waits instead of cutting a running apply off.
+    concurrency:
+      group: deploy-chat
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # the OIDC token AWS trusts
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION || 'latest' }}
+          terraform_wrapper: false
+
+      - name: Build the Lambda package
+        run: uv run python -m src.build_chat_lambda
+
+      - name: AWS login (OIDC -> deepsets-chat-deployer)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_CHAT_DEPLOYER_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Terraform plan
+        env:
+          STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra/chat init "-backend-config=bucket=$STATE_BUCKET"
+          terraform -chdir=infra/chat plan -out=chat.tfplan
+          {
+            echo '### infra/chat plan'
+            echo '```'
+            terraform -chdir=infra/chat show -no-color chat.tfplan | tail -n 40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform apply
+        run: terraform -chdir=infra/chat apply chat.tfplan
+
+      - name: Check through the site
+        run: |
+          curl --silent --show-error --fail --retry 3 --retry-all-errors --max-time 20 \
+            https://map.deepsets.io/api/v1/healthz | jq -e '.ok == true'
+          curl --silent --show-error --fail --max-time 60 -N \
+            -H 'Content-Type: application/json' --data @tests/fixtures/chat_request.json \
+            https://map.deepsets.io/api/v1/chat | tee turn.sse
+          grep -q '^event: done' turn.sse
