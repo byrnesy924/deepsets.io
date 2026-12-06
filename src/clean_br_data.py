@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from time import perf_counter
 
@@ -16,43 +17,93 @@ from src.utils.data_loading import PATHS, load_raw_tracklists
 
 logger = logging.getLogger(__name__)
 
-# Encoding errors caught by hand.
-# ?-Ziq --> Mu-Ziq; ?Ztek -> AZtek; ?kkord --> Akkord; Ã˜ [Phase] --> Ø [Phase];
-# RÃ¸dhÃ¥d --> Rødhåd;
-# Ã‚me --> Ame; Ã…re:gone --> Åre:gone; Ã…MRTÃœM --> ÅMRTÜM; Ã…NTÃ†GÃ˜NIST --> ÅNTÆGØNIST
+# Mojibake (UTF-8 bytes read as cp1252, e.g. "FlÃ¼gel") is repaired generically by
+# `repair_mojibake_text`. These are the hand fixes it cannot do, applied afterwards:
+# - "?" and U+FFFD mean the character was already lost when the scraper cached the page
+#   (cp1252 + errors="replace"), so the true name is restored by hand;
+# - "μ-Ziq" is what "Î¼-Ziq" repairs to; the project spells it Mu-Ziq.
 MOJIBAKE_FIXES: list[tuple[str, str]] = [
     ("?-Ziq", "Mu-Ziq"),
     ("?Ztek", "AZtek"),
     ("?kkord", "Akkord"),
-    ("Ã˜ [Phase]", "Ø [Phase]"),
-    ("RÃ¸dhÃ¥d", "Rødhåd"),
-    ("Ã‚me", "Ame"),
-    ("Ã…re:gone", "Åre:gone"),
-    ("Ã…MRTÃœM", "ÅMRTÜM"),
-    ("Ã…NTÃ†GÃ˜NIST", "ÅNTÆGØNIST"),
-    ("ÃŽÂ¼-Ziq", "Mu-Ziq"),
-    ("Î¼-Ziq", "Mu-Ziq"),
+    ("μ-Ziq", "Mu-Ziq"),
+    ("CHÅ�OPAK Z SÄ„SIEDÅ¹TWA", "CHŁOPAK Z SĄSIEDZTWA"),
+    ("SequÊncia Do BotadÃo", "Sequência Do Botadão"),
 ]
 
-# Whole-cell placeholders for an unknown artist/track: "?", "??", "ID", "Id", "id", or blank.
-# "?ME" is a real artist and is deliberately not matched.
-UNKNOWN_NAME_PATTERN = r"\s*(?:\?+|id)?\s*"
+# cp1252 leaves these five bytes undefined; Python's codec refuses them, so map them through.
+_CP1252_UNDEFINED_BYTES = {0x81, 0x8D, 0x8F, 0x90, 0x9D}
 
-# Separators between multiple artists / B2B DJs. Not split when followed by "the"
-# (e.g. "Echo & The Bunnymen", "Kool & The Gang").
-NAME_SPLIT_PATTERN = re.compile(r"\s+(?:&|and|b2b|x)\s+(?!the\b)", re.IGNORECASE)
-
-# Words left behind in RemixOrEdit once "Mix"/"Edit"/etc. are stripped, e.g. "(Original Mix)"
-# -> "Original". A cell made up only of these words is not a remixer.
-GENERIC_REMIX_PATTERN = (
-    r"\s*(?:(?:original|extended|radio|club|album|single|short|long|full|main|clean|explicit"
-    r"|vip)\s*)+"
+# Whole-cell placeholders for an unknown artist/track: "?", "??", "ID", "Id", "id", "Unreleased",
+# "Unknown (Artist)", "Various (Artists)", "Untitled", or blank.
+# "?ME" and "James iD" are real artists and are deliberately not matched.
+UNKNOWN_NAME_PATTERN = (
+    r"\s*(?:\?+|id|unreleased|unknown(?:\s+artist)?|various(?:\s+artists)?|untitled)?\s*"
 )
 
-FUZZY_MATCH_THRESHOLD = 80  # pairs scoring above this are merged
+# Separators between multiple artists / B2B DJs / collaborators: "&", "and", "b2b", "x", "vs.",
+# " + ", "ft."/"feat.", ";" and a spaced " / " (a tight "KI/KI" is one name). Bands whose name
+# contains a separator ("Kool & The Gang") must be listed in resources/no_split_names.txt.
+NAME_SPLIT_PATTERN = re.compile(
+    r"\s*;\s*|\s+/\s+|\s+(?:&|and|b2b|x|vs\.?|\+|ft\.?|feat\.?|featuring)\s+", re.IGNORECASE
+)
+
+# Words that describe a version rather than name a remixer: "(Original Mix)", "(Kid Crème Vocal
+# Mix)" -> trailing "Vocal" is dropped. A cell made up only of these words is not a remixer.
+GENERIC_REMIX_WORDS = (
+    "original",
+    "extended",
+    "radio",
+    "club",
+    "album",
+    "single",
+    "short",
+    "long",
+    "full",
+    "main",
+    "clean",
+    "explicit",
+    "vip",
+    "vocal",
+    "instrumental",
+    "acapella",
+    "acappella",
+    "intro",
+    "outro",
+    "live",
+    "unreleased",
+    "dub",
+    "remaster",
+    "remastered",
+)
+GENERIC_REMIX_PATTERN = r"\s*(?:(?:" + "|".join(GENERIC_REMIX_WORDS) + r")\s*)+"
+
+# A parenthetical in a track name names a remixer only if it ends in one of these, e.g.
+# "(Boys Noize Remix)", "(Paul Mond Flip)". Other parentheticals are subtitles, e.g.
+# "(Into Your Hands)".
+REMIX_KEYWORD_PATTERN = re.compile(
+    r"\b(?:remix|rmx|re-?edit|edit|re-?work|rework|flip|re-?fix|refix|bootleg|mashup|vip|dub"
+    r"|version|mix|cut|remaster(?:ed)?)\b",
+    re.IGNORECASE,
+)
+PAREN_GROUP_PATTERN = re.compile(r"\(([^()]*)\)")
+FEATURED_PATTERN = re.compile(r"\b(?:ft|feat|featuring)\b\.?\s+(.+)$", re.IGNORECASE)
+FEATURED_PAREN_PATTERN = re.compile(r"\(\s*(?:ft|feat|featuring)\b\.?\s+([^()]*)\)", re.IGNORECASE)
+
+# Fuzzy merging runs in tiers (see `clean_data`):
+#  1. names equal once case, accents and punctuation are ignored ("JAY-Z" / "Jay Z") always merge;
+#  2. other pairs merge only above FUZZY_MATCH_THRESHOLD, and only if both names are long enough
+#     (short names differ by one letter all the time);
+#  3. pairs above FUZZY_REVIEW_THRESHOLD are saved to FuzzyMatching.csv for manual review, with
+#     `never` / `always` overrides in resources/artist_merge_overrides.json.
+FUZZY_MATCH_THRESHOLD = 92  # pairs scoring above this are merged
 FUZZY_REVIEW_THRESHOLD = 65  # pairs scoring above this are saved for manual review
+FUZZY_MIN_NAME_LENGTH = 8
+NORMALISED_MIN_KEY_LENGTH = 3  # "A" / "A-" / "A$$" all normalise to "a": too short to trust
 
 ARTIST_COL_REGEX = r"(DJ\d+)|(RemixOrEdit\d+)|(Artist\d+)"
+# Featured artists are kept apart from Artist* so the graph and the genre search ignore them.
+FEATURED_COL_REGEX = r"Featured\d+"
 
 
 def identify_remix_or_edit(track_name):
@@ -100,10 +151,78 @@ def load_merge_overrides(path: Path | None = None) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns)
 
 
+def repair_mojibake_text(text):
+    """Undo UTF-8 text that was decoded as cp1252 ("FlÃ¼gel" -> "Flügel").
+
+    Returns the input unchanged when it is not mojibake ("Âme", "Beyoncé", "Ø [Phase]" all fail
+    the UTF-8 decode) or when a character was already lost (U+FFFD).
+    """
+    if not isinstance(text, str) or text.isascii():
+        return text
+    raw = bytearray()
+    for char in text:
+        try:
+            raw += char.encode("cp1252")
+        except UnicodeEncodeError:
+            if ord(char) not in _CP1252_UNDEFINED_BYTES:
+                return text
+            raw.append(ord(char))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return text
+
+
 def fix_mojibake(series: pd.Series) -> pd.Series:
+    if series.isna().all():
+        return series
+    series = series.map(repair_mojibake_text)
     for broken, fixed in MOJIBAKE_FIXES:
         series = series.str.replace(broken, fixed, regex=False)
     return series
+
+
+def extract_featured(track_name) -> str | float:
+    """Featured artists from a raw track name: "A ft. B & C - Title" and "Title (feat. B)"."""
+    if not isinstance(track_name, str):
+        return np.nan
+    found = []
+    head = re.match(r"^(.*?)\s+-\s", track_name)  # the "Artist ft. X" part before the title
+    if head and (match := FEATURED_PATTERN.search(head.group(1))):
+        found.append(match.group(1).strip())
+    found += [m.strip() for m in FEATURED_PAREN_PATTERN.findall(track_name)]
+    found = [name for name in found if name]
+    return " & ".join(found) if found else np.nan
+
+
+def _clean_remixer_text(text: str) -> str:
+    """Remixer name from the text before a remix keyword ("Mark Broom's" -> "Mark Broom")."""
+    text = re.sub(r"\bunreleased\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" -–,;:")
+    text = re.sub(r"['’]s$", "", text)
+    tokens = text.split()
+    while tokens and (
+        tokens[-1].lower() in GENERIC_REMIX_WORDS or re.fullmatch(r"(?:19|20)\d{2}", tokens[-1])
+    ):
+        tokens.pop()  # "Kid Crème Vocal" -> "Kid Crème"; "2009" (from "2009 Remaster") -> nothing
+    text = " ".join(tokens)
+    return text if re.search(r"[^\W\d_]", text) else ""  # needs at least one letter
+
+
+def extract_remixers(track_name) -> str | float:
+    """Remixers named in a track's parentheticals, joined with " & " (split into columns later).
+
+    Only parentheticals ending in a remix keyword count; subtitles like "(Into Your Hands)" and
+    version labels like "(Live)" or "(Original Mix)" give nothing.
+    """
+    if not isinstance(track_name, str):
+        return np.nan
+    found = []
+    for group in PAREN_GROUP_PATTERN.findall(track_name):
+        keyword = REMIX_KEYWORD_PATTERN.search(group)
+        if keyword and (who := _clean_remixer_text(group[: keyword.start()])):
+            found.append(who)
+    return " & ".join(found) if found else np.nan
 
 
 def null_unknown_names(series: pd.Series) -> pd.Series:
@@ -124,6 +243,8 @@ def null_generic_remix_words(series: pd.Series) -> pd.Series:
 
 def split_names(series: pd.Series, prefix: str, no_split: list[str] = ()) -> pd.DataFrame:
     """Split collabs/B2Bs into columns prefix0, prefix1, ... leaving `no_split` names intact."""
+    if series.isna().all():
+        return pd.DataFrame({f"{prefix}0": pd.Series(np.nan, index=series.index, dtype=object)})
     protected = series.copy()
     tokens = {}
     for i, name in enumerate(no_split):
@@ -184,16 +305,42 @@ def score_artist_pairs(
     return pairs, hist, bin_edges
 
 
+def normalise_name(name: str) -> str:
+    """Case, accent and punctuation-insensitive key: "JAY-Z" / "Jay Z" -> "jayz"."""
+    decomposed = unicodedata.normalize("NFKD", name)
+    stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", "", stripped.casefold())
+
+
+def normalised_equal_pairs(names: list[str], min_key_length: int = NORMALISED_MIN_KEY_LENGTH):
+    """Tier 1 of the merge: names that differ only in case, accents, spacing or punctuation.
+
+    Returned as `always` overrides (columns artist_a, artist_b, action). Keys shorter than
+    `min_key_length` are skipped: "A", "A-" and "A$$" are different artists.
+    """
+    by_key: dict[str, list[str]] = {}
+    for name in names:
+        key = normalise_name(name)
+        if len(key) >= min_key_length:
+            by_key.setdefault(key, []).append(name)
+    rows = [(group[0], other, "always") for group in by_key.values() for other in group[1:]]
+    return pd.DataFrame(rows, columns=["artist_a", "artist_b", "action"])
+
+
 def build_merge_map(
     pairs: pd.DataFrame,
     name_counts: pd.Series,
     threshold: float = FUZZY_MATCH_THRESHOLD,
     overrides: pd.DataFrame | None = None,
+    min_length: int = 0,
 ) -> dict[str, str]:
     """Cluster similar names (connected components) and map each to its cluster's canonical name.
 
-    Canonical name = most frequent spelling in the cluster (ties broken alphabetically).
-    Overrides: `never` removes the direct link between two names; `always` adds one.
+    Canonical name = most frequent spelling in the cluster. Ties prefer the spelling with more
+    accented characters ("Âme" over "Ame"), then alphabetical order.
+    A scored pair is linked when it scores above `threshold` and both names have at least
+    `min_length` characters. Overrides: `never` removes the direct link between two names;
+    `always` adds one regardless of score or length.
     """
     parent: dict[str, str] = {}
 
@@ -219,7 +366,7 @@ def build_merge_map(
 
     links = pairs.loc[pairs["StringSimilarity"] > threshold, ["Artist1", "Artist2"]]
     for a, b in links.itertuples(index=False):
-        if frozenset((a, b)) not in never:
+        if frozenset((a, b)) not in never and min(len(a), len(b)) >= min_length:
             union(a, b)
     for a, b in always:
         union(a, b)
@@ -237,7 +384,10 @@ def build_merge_map(
 
     merge_map = {}
     for members in clusters.values():
-        canonical = min(members, key=lambda n: (-name_counts.get(n, 0), n))
+        canonical = min(
+            members,
+            key=lambda n: (-name_counts.get(n, 0), -sum(not c.isascii() for c in n), n),
+        )
         merge_map.update({m: canonical for m in members if m != canonical})
     return merge_map
 
@@ -281,38 +431,48 @@ def clean_data(
     no_split_names = load_no_split_names() if no_split_names is None else no_split_names
     merge_overrides = load_merge_overrides() if merge_overrides is None else merge_overrides
 
+    # Repair encoding first, so the featured/remixer names and the fuzzy merge see real names
+    for col in ("Artist", "DJ", "TrackName"):
+        df[col] = fix_mojibake(df[col])
+
+    # "Artist ft. X - Title": X is only in the raw track name, so read it before it's stripped
+    df["Featured"] = df["TrackName"].map(extract_featured).astype(object)
+
     # Remove artist from the track name - regex remove everything before "\-"
     df["TrackName"] = df["TrackName"].str.replace(r".*\-\s", "", regex=True)
     df["TrackName"] = df["TrackName"].str.strip()
     df["TrackName"] = df["TrackName"].str.replace(r"\s+", " ", regex=True)
+    df["TrackName"] = df["TrackName"].str.replace(
+        r"\s*\(\s*unreleased\s*\)", "", case=False, regex=True
+    )
     # From here we don't really care about the track name except to search beatport.
 
-    df["Artist"] = fix_mojibake(df["Artist"])
-    df["DJ"] = fix_mojibake(df["DJ"])
-
-    df["RemixOrEdit"] = df["TrackName"].str.extract(r"\((.*?)\)", expand=False)
-    df["RemixOrEdit"] = df["RemixOrEdit"].str.replace(
-        r"(Remix)|(\()|(\))|(Edit)|(bootleg)|(Version)|(Vocal Mix)|(Mix)"
-        r"|(Instrumental Mix)|(Instrumental)|(Dub)",
-        "",
-        case=False,
-        regex=True,
+    df["RemixOrEdit"] = null_generic_remix_words(
+        df["TrackName"].map(extract_remixers).astype(object)
     )
-    df["RemixOrEdit"] = null_generic_remix_words(df["RemixOrEdit"].str.strip())
 
-    # Split collabs, B2Bs and multiple remixers into numbered columns
+    # Split collabs, B2Bs, featured artists and multiple remixers into numbered columns
     df = pd.concat(
         [
             df,
             split_names(df["Artist"], "Artist", no_split_names),
             split_names(df["DJ"], "DJ", no_split_names),
             split_names(df["RemixOrEdit"], "RemixOrEdit", no_split_names),
+            split_names(df["Featured"], "Featured", no_split_names),
         ],
         axis=1,
     )
 
     # Unknown artists/tracks become NaN so they never form a node
-    name_cols = ["Artist", "DJ", "TrackName", "RemixOrEdit", *df.filter(regex=ARTIST_COL_REGEX)]
+    name_cols = [
+        "Artist",
+        "DJ",
+        "TrackName",
+        "RemixOrEdit",
+        "Featured",
+        *df.filter(regex=ARTIST_COL_REGEX),
+        *df.filter(regex=FEATURED_COL_REGEX),
+    ]
     for col in name_cols:
         df[col] = null_unknown_names(df[col])
 
@@ -322,19 +482,39 @@ def clean_data(
 
     # Fuzzy matching of artist names. This is a static, point-in-time dataset, so score every
     # pair, choose a cutoff by inspecting the distribution, and merge clusters above it.
-    artist_cols = df.filter(regex=ARTIST_COL_REGEX).columns
+    artist_cols = [*df.filter(regex=ARTIST_COL_REGEX), *df.filter(regex=FEATURED_COL_REGEX)]
     start = perf_counter()
     name_counts = pd.concat([df[col] for col in artist_cols]).value_counts()
-    pairs, hist, bin_edges = score_artist_pairs(name_counts.index.tolist())
+    names = name_counts.index.tolist()
+    pairs, hist, bin_edges = score_artist_pairs(names)
     print(f"Took {(perf_counter() - start) / 60:.2f}mins to do string similarity.")
 
     _plot_histograms(pairs, hist, bin_edges, save_visualisation)
     pairs.to_csv(PATHS.processed.fuzzy_matching, index=False)
 
-    merge_map = build_merge_map(pairs, name_counts, overrides=merge_overrides)
+    # Tier 1: names equal once case/accents/punctuation are ignored always merge, unless vetoed
+    vetoed = {
+        frozenset((a, b))
+        for a, b, action in merge_overrides[["artist_a", "artist_b", "action"]].itertuples(
+            index=False
+        )
+        if action == "never"
+    }
+    exact = normalised_equal_pairs(names)
+    allowed = [
+        frozenset((a, b)) not in vetoed for a, b in zip(exact.artist_a, exact.artist_b, strict=True)
+    ]
+    exact = exact[allowed]
+    print(f"{len(exact)} spellings differ only in case, accents or punctuation.")
+    overrides_all = pd.concat([merge_overrides, exact], ignore_index=True)
+
+    # Tier 2: close fuzzy matches between longer names. The rest is in the review file.
+    merge_map = build_merge_map(
+        pairs, name_counts, overrides=overrides_all, min_length=FUZZY_MIN_NAME_LENGTH
+    )
     print(f"Merging {len(merge_map)} artist spellings into canonical names.")
     for col in artist_cols:
-        df[col] = df[col].map(merge_map).fillna(df[col])
+        df[col] = df[col].replace(merge_map)
 
     print(f"Took {(perf_counter() - start) / 60:.2f}mins to do all of artist fuzzy matching.")
     return df
