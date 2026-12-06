@@ -353,3 +353,8 @@ Phase 3:
 Phase 4:
 - Put a secret in Cloudfront that workers use to access AWS and initate the lambda; 403 on any other request
 - Used FastAPI for response streaming lambda --> see chat documentation and folder
+
+Phase 5:
+- Billing and observability, plus health of the website
+- When chat fails, see section G of pipeline_map.md (contains command to diagnose each step in the chain)
+- When website goes live / is integrating or want to update graph or infrastructure, also use pipeline_map.md
