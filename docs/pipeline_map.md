@@ -84,6 +84,15 @@ checks (typecheck, lint, tests, build, bundle budget, Playwright + axe), then de
 **Laptop way:** `cd web; npm run deploy` (builds with `--mode published`, then `wrangler deploy`;
 needs `npx wrangler login`). Undo a deploy: see D.
 
+**Check the new version is live:**
+```powershell
+cd web; npx wrangler deployments list | Select-Object -First 12; cd ..   # newest entry: a minute ago (CI's token, or your login)
+curl.exe -sI https://map.deepsets.io/ | Select-String "HTTP/|content-security-policy"
+curl.exe -s https://map.deepsets.io/api/v1/healthz                       # {"ok":true}: the Worker reaches the chat Lambda
+```
+Then hard-reload the site (Ctrl+F5) so the browser fetches the new `index.html`, and look for the
+change you shipped. Chat broken afterwards: section G.
+
 ### D. Roll back (and forward)
 Rehearsed 2026-12-04 (backend build plan, step 3.9): the site followed in about a minute.
 
@@ -116,6 +125,21 @@ A site rollback is undone by the next deploy (any merge into `main`): fix the co
 commit, before merging again. Graph and site roll back independently.
 
 ### E. Regular upkeep
+**Monthly: the 10-minute review** (backend build plan 5.8; first working day of the month).
+Compare with the estimates in `docs/backend_build_plan.md` (each phase's cost line).
+1. **AWS money:** Billing → Cost Explorer → the saved report "deepsets by stack" (group by tag
+   `stack`), last month. Expect cents; anything over $1 has a reason you should be able to name.
+2. **Cloudflare money:** Manage Account → Billing → Billable Usage. Expect $0.
+3. **Cloudflare free limits:** Workers & Pages → `boiler-room-map` → Metrics (busiest day vs.
+   100,000 requests; errors near 0); R2 → Overview (storage, reads, writes vs. the free tier).
+4. **The chat:** CloudWatch → Logs Insights → `deepsets-chat/turns-and-cost-per-day` (14 days
+   kept) and the `deepsets-chat-*` alarm history (anything that fired and why).
+5. **What people thought:** the month's 👎 ratings:
+   `aws dynamodb scan --table-name deepsets-chat --filter-expression "begins_with(pk, :f) and rating = :d" --expression-attribute-values '{\":f\":{\"S\":\"feedback#\"},\":d\":{\"S\":\"down\"}}' --query "Items[].[created_at.S,question.S]" --output table`
+6. **Still on?** The `smoke` workflow ran this month (Actions → smoke; GitHub pauses schedules
+   after 60 days without commits) and no token expires within the next month (credential table
+   below).
+
 **Every few months: fresh communities** (TODO 1). Communities otherwise only grow from the
 previous ones. Preview first (A, step 3 with `--fresh-communities`), then publish (B, tick
 `fresh_communities`).
@@ -194,6 +218,13 @@ curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_req
 ```
 - Until the Lambda concurrency quota is raised (backend build plan 4.7), add
   `"-var=max_concurrency=-1"` to `plan`, or the apply fails on the reservation.
+- **Is the live Lambda the code in the repo?** Build, then plan: `No changes` means yes (the zip
+  is reproducible, so the same code gives the same `source_code_hash`). A `source_code_hash`
+  change with no code change means an earlier apply used a stale zip (e.g. code edited, apply run
+  without rebuilding): apply to bring it in line. When it was last deployed:
+  `aws lambda get-function --function-name deepsets-chat --query "Configuration.[LastModified,CodeSha256]"`.
+- After an apply, check it end to end: `curl.exe -s https://map.deepsets.io/api/v1/healthz`, the
+  chat `curl` above, and `aws logs tail /aws/lambda/deepsets-chat --since 5m --filter-pattern '"chat_turn"'`.
 - Logs: `aws logs tail /aws/lambda/deepsets-chat --since 30m` (kept 14 days); the Worker side:
   `cd web; npx wrangler tail --format pretty`.
 - Undo: rebuild from the previous commit (`git checkout <commit> -- src/chat`) and apply again;
@@ -243,6 +274,9 @@ aws logs tail /aws/lambda/deepsets-chat --since 30m --filter-pattern '"chat_turn
 aws lambda get-function --function-name deepsets-chat --query "Configuration.[State,LastUpdateStatus]"
 aws cloudwatch describe-alarms --alarm-name-prefix deepsets-chat --query "MetricAlarms[].[AlarmName,StateValue]" --output table
 ```
+Or, in the console: **CloudWatch → Logs Insights → Saved queries → `deepsets-chat/…`**
+(`errors-and-tracebacks`, `failed-turns`, `slowest-turns`, `turns-and-cost-per-day`; defined in
+`infra/chat/queries.tf`; they see the last 14 days).
 Look for `Traceback`, `ModuleNotFoundError` (a bad `CHAT_CORE` or package), `no graph available`
 (the graph fetch failed), `couldn't record chat spend` (DynamoDB). Fix the code or setting and
 redeploy (section F), or rebuild the previous commit to undo.
