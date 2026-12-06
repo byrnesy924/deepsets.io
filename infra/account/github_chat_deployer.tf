@@ -173,9 +173,16 @@ data "aws_iam_policy_document" "chat_deployer" {
     ]
     resources = ["arn:aws:cloudwatch:${local.region}:${local.account_id}:alarm:${local.chat}-*"]
   }
+  # The alarms' data source looks the topic up (and the provider reads its tags too: added
+  # 2026-12-06 after CI's first run asked for it).
   statement {
-    sid       = "AlertsTopic" # the alarms' data source looks the topic up
-    actions   = ["sns:GetTopicAttributes", "sns:ListTopics"]
+    sid       = "AlertsTopic"
+    actions   = ["sns:GetTopicAttributes", "sns:ListTagsForResource"]
+    resources = [aws_sns_topic.alerts.arn]
+  }
+  statement {
+    sid       = "ListTopics" # no resource-level permission exists for listing
+    actions   = ["sns:ListTopics"]
     resources = ["*"]
   }
 
