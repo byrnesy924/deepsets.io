@@ -14,6 +14,7 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 | Put a new version of the website live | C. Deploy the site | Yes |
 | Undo a graph or a site change (or redo it) | D. Roll back | Yes |
 | Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
+| Put a new version of the chat back end live | F. Deploy the chat Lambda | Yes |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
@@ -142,6 +143,19 @@ Rotate with **new, swap, check, delete**, so nothing is ever without a working c
 
 A token found in a log, a commit or a chat: delete it first, then create the new one.
 
+**Piping a secret into a CLI on Windows PowerShell 5.1:** run
+`$OutputEncoding = New-Object System.Text.UTF8Encoding $false` first. Otherwise PowerShell may
+prefix the piped text with an invisible UTF-8 byte-order mark (bytes `EF BB BF`), and the stored
+secret silently differs from the real one (2026-12-06: it broke `CHAT_ORIGIN_SECRET` and
+`CHAT_ORIGIN`; the symptom was an immediate 502 `upstream` from the Worker).
+
+**Rotating the chat origin secret** (shared by the Worker and the Lambda): new value into SSM
+(`aws ssm put-parameter --name /deepsets/chat/origin-secret --type SecureString --value $s
+--overwrite`) and into the Worker (`$s | npx wrangler secret put CHAT_ORIGIN_SECRET`, from `web/`),
+then restart the Lambda, which reads it once at cold start
+(`aws lambda update-function-configuration --function-name deepsets-chat --description "..."`).
+Rate-limit counters restart too (the secret keys the visitor hash): harmless.
+
 **Chat limits** (decided 2026-12-06: 5 questions a minute and 60 a day per visitor, $1 a day for
 all model use). They are environment variables on the chat Lambda, read at start-up by
 `LimitSettings.from_env()` in `src/chat/limits.py` (defaults there):
@@ -150,16 +164,41 @@ all model use). They are environment variables on the chat Lambda, read at start
 |---|---|---|
 | `CHAT_RATE_PER_MINUTE` | 5 | questions per visitor per minute (then 429 with `Retry-After`) |
 | `CHAT_RATE_PER_DAY` | 60 | questions per visitor per UTC day |
+| `CHAT_FEEDBACK_PER_MINUTE` | 10 | thumbs up / down per visitor per minute (own counter) |
 | `CHAT_DAILY_CAP_USD` | 1.00 | all visitors together, per UTC day (then 503 `over_budget`) |
 | `CHAT_PRICE_INPUT_PER_MTOK` / `CHAT_PRICE_OUTPUT_PER_MTOK` | 0.10 / 0.50 | the model's $ per million tokens, to price usage; set to the real model's when one is chosen |
 
 To change one: edit the variable's `default` in `infra/chat/variables.tf` (`rate_per_minute`,
-`rate_per_day`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
+`rate_per_day`, `feedback_per_minute`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
 `max_concurrency`: chats running at once, default 5), then
 `terraform -chdir=infra/chat plan` and `apply`; the next cold start picks it up. Don't change it in the AWS console:
 Terraform would put it back. A "visitor" is a keyed hash of the IP (IPv6: its /64), never the
 IP itself. Today's spend, in micro-dollars:
 `aws dynamodb get-item --table-name deepsets-chat --key '{\"pk\":{\"S\":\"spend#YYYYMMDD\"}}'`.
+
+### F. Deploy the chat Lambda (goes live at once; not automated by CI)
+The chat back end is `src/chat/` (FastAPI) on AWS Lambda, reached only through the Worker's
+`/api/*` proxy. Code, limits and Lambda settings all deploy the same way, from the repo root:
+
+**Preview first:** `uv run pytest tests/test_chat_*.py`, then the local server
+(`$env:CHAT_ORIGIN_SECRET = "dev"; uv run python -m uvicorn src.chat.app:create_default_app
+--factory --port 8000`) and either `curl` with `tests/fixtures/chat_request.json` or the site
+locally (`cd web; npm run dev -- --mode published`, which forwards `/api` to it).
+
+```powershell
+uv run python -m src.build_chat_lambda                 # build/chat-lambda.zip (same code -> same hash)
+terraform -chdir=infra/chat plan "-out=chat.tfplan"    # code change: source_code_hash; limits: environment
+terraform -chdir=infra/chat apply "chat.tfplan"
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+- Until the Lambda concurrency quota is raised (backend build plan 4.7), add
+  `"-var=max_concurrency=-1"` to `plan`, or the apply fails on the reservation.
+- Logs: `aws logs tail /aws/lambda/deepsets-chat --since 30m` (kept 14 days); the Worker side:
+  `cd web; npx wrangler tail --format pretty`.
+- Undo: rebuild from the previous commit (`git checkout <commit> -- src/chat`) and apply again;
+  the zip is reproducible, so it is byte for byte the old package.
+- The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
+  the Function URL changes or the secret is rotated (section E).
 
 ### Step by step (same code; useful when one step needs a rerun or a flag)
 | Step | Command | Check |

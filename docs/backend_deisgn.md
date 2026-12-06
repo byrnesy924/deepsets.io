@@ -262,6 +262,13 @@ Cost is a first-class requirement. Rules for every design choice:
     token counts, with prompt caching; the model choice dominates cost. The only back-end change
     is that credential (SSM parameter or Bedrock permission on the chat role) plus the provider's
     monthly limit; the phase 4 caps (daily spend, concurrency) apply from the first real call.
+    - **Cancellation (contract 6.6 #7):** Lambda keeps a streaming function running after the
+      client leaves, so add an explicit cancel: `POST /api/v1/chat/cancel {messageId}` writes
+      `cancel#<messageId>` (TTL) to `deepsets-chat`; the front end's Stop button calls it, and
+      the Worker calls it when the visitor's connection drops mid-stream (it learns `messageId`
+      from `meta`); the harness checks the flag every 1-2 s while the core runs and closes the
+      core (its ``finally`` stops the model call). A contract change: both design docs,
+      `contract.ts` / the chat transport, `src/chat/`.
 
 # Front end ↔ back end contract
 **Kept identical in `docs/front_end_design.md` and `docs/backend_deisgn.md`; change both
@@ -486,7 +493,11 @@ only; failures are silent (logged in the console).
    with `user`, within limits) and re-apply the system prompt and limits every turn, since
    the client could edit earlier assistant turns.
 7. **Cancellation:** when the client disconnects, stop the model call promptly so a cancelled
-   turn stops costing money.
+   turn stops costing money. *Known limitation (2026-12-06):* AWS Lambda doesn't stop or notify
+   a response-streaming function when the client disconnects, so today a cancelled turn runs to
+   completion; its cost is counted against the daily cap and bounded by `max_tokens`, the
+   function timeout and the concurrency limit. Planned fix: an explicit
+   `POST /api/v1/chat/cancel {messageId}` (back-end design TODO 11).
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
 9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker

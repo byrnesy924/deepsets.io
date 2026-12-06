@@ -122,6 +122,10 @@ async def run_turn(
                 return
             else:  # Status, Tool, Suggestions
                 yield sse(*to_wire(item))
+    except (GeneratorExit, asyncio.CancelledError):
+        # The server closed this stream before `done`: the visitor disconnected.
+        log.info("turn %s cancelled by the client; stopping the core", turn.message_id)
+        raise
     finally:
         # Normal end, or the visitor disconnected (this generator was closed or cancelled).
         task.cancel()

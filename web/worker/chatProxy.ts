@@ -72,7 +72,16 @@ export async function proxyChat(
     upstream = await upstreamFetch(
       new Request(new URL(url.pathname, config.origin), { method: 'POST', headers, body }),
     );
-  } catch {
+  } catch (error) {
+    // Visible in `npx wrangler tail` and the dashboard's Worker logs. Names the target host so a
+    // bad CHAT_ORIGIN is obvious; never the secret.
+    let target = '(unparseable CHAT_ORIGIN)';
+    try {
+      target = new URL(config.origin).host;
+    } catch {
+      // keep the placeholder
+    }
+    console.error(`chat proxy: request to ${target} failed:`, String(error));
     return apiError(502, 'upstream', "The chat service didn't answer.");
   }
 

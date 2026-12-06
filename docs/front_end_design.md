@@ -704,7 +704,11 @@ only; failures are silent (logged in the console).
    with `user`, within limits) and re-apply the system prompt and limits every turn, since
    the client could edit earlier assistant turns.
 7. **Cancellation:** when the client disconnects, stop the model call promptly so a cancelled
-   turn stops costing money.
+   turn stops costing money. *Known limitation (2026-12-06):* AWS Lambda doesn't stop or notify
+   a response-streaming function when the client disconnects, so today a cancelled turn runs to
+   completion; its cost is counted against the daily cap and bounded by `max_tokens`, the
+   function timeout and the concurrency limit. Planned fix: an explicit
+   `POST /api/v1/chat/cancel {messageId}` (back-end design TODO 11).
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
 9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker
