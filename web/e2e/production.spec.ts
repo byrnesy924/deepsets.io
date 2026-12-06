@@ -20,9 +20,9 @@ test('the production build works under the production CSP', async ({ page }) => 
     'Ben UFO',
   );
   await expect(page.locator('canvas').first()).toBeVisible();
-  await page.getByRole('button', { name: 'Ask the graph' }).click();
+  await page.getByRole('button', { name: 'Ask the Selector' }).click();
   await page
-    .getByRole('textbox', { name: 'Ask a question about the graph' })
+    .getByRole('textbox', { name: 'Ask the Selector a question' })
     .fill('Who is Ben UFO linked to?');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('button', { name: 'Good answer' })).toBeVisible();

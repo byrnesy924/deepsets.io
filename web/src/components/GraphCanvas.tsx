@@ -19,6 +19,7 @@ import {
 } from '../graph/focus';
 import { type CrossEdgeVisibility, type View, viewReducers } from '../graph/highlight';
 import { type Bundle, type Island, computeBundles, computeIslands } from '../graph/islands';
+import { INTRO_END, INTRO_MS, INTRO_START, type IntroPhase } from '../graph/intro';
 import type { ArtistPath } from '../graph/paths';
 import type { GraphPalette } from '../graph/style';
 import { drawIslandOverlay } from './islandOverlay';
@@ -37,6 +38,8 @@ type Props = {
   /** Community picked in the island list (null: none). */
   island: number | null;
   path: ArtistPath | null;
+  /** First-visit intro: pulled back while `waiting`, swoops in when `playing`. */
+  intro: IntroPhase;
 };
 
 /** Camera ratio above which cross-community edges are hidden (1 = whole graph in view; 0.2 =
@@ -50,6 +53,9 @@ const SETTLE_MS = 120;
 const FOCUS_FILL = 0.42;
 /** Share of the free view an island or a path fills. */
 const AREA_FILL = 0.8;
+
+/** Length of the camera flight to a selected artist, path or island. */
+const FLY_MS = 900;
 
 const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -77,6 +83,7 @@ export function GraphCanvas({
   filter,
   island,
   path,
+  intro,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<Renderer | null>(null);
@@ -93,6 +100,8 @@ export function GraphCanvas({
   useEffect(() => {
     onSelectRef.current = onSelect;
   }, [onSelect]);
+  const introRef = useRef(intro);
+  introRef.current = intro;
 
   const applyView = (renderer: Renderer) => {
     const { nodeReducer, edgeReducer } = viewReducers(graph, {
@@ -152,11 +161,11 @@ export function GraphCanvas({
       y: position.y - (dx * (unitX.y - origin.y) + dy * (unitY.y - origin.y)),
       ratio,
     };
-    // First focus on a fresh renderer (e.g. opening a ?node= link): jump, don't animate. An
-    // animation started this early was being cut short (camera stopped at ratio ~0.98).
+    // Focus made while the renderer is brand new (opening a ?node= link): jump, don't animate. An
+    // animation started this early was being cut short (camera stopped at ratio ~0.98). Every
+    // later focus (a click, a link) zooms there; see the timer that sets hasFocusedRef.
     if (!hasFocusedRef.current || prefersReducedMotion()) camera.setState(target);
-    else void camera.animate(target, { duration: 450 });
-    hasFocusedRef.current = true;
+    else void camera.animate(target, { duration: FLY_MS });
   };
 
   // Create the renderer once per graph.
@@ -186,6 +195,11 @@ export function GraphCanvas({
     renderer.on('leaveNode', () => (container.style.cursor = ''));
     rendererRef.current = renderer;
     hasFocusedRef.current = false;
+    // A deep-link focus runs in this same effect flush (jumps); once it has, animate.
+    const focusTimer = setTimeout(() => (hasFocusedRef.current = true), 300);
+    // First visit: start pulled back; the intro effect below swoops in once the visitor presses
+    // "Explore the graph" (immediately, if they already did while the graph was loading).
+    if (introRef.current !== 'skip') renderer.getCamera().setState(INTRO_START);
     // Level of detail for cross-community edges. Zoomed out: none (applied at once when the
     // threshold is crossed). Zoomed in: those touching on-screen nodes, recomputed once the
     // camera settles so panning stays smooth.
@@ -243,12 +257,22 @@ export function GraphCanvas({
     // Dev-only handle for debugging in the console and probing in tests; stripped from builds.
     if (import.meta.env.DEV) Object.assign(window, { __sigma: renderer });
     return () => {
+      clearTimeout(focusTimer);
       clearTimeout(settleTimer);
       rendererRef.current = null;
       renderer.kill(); // frees the WebGL contexts and listeners
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per graph; the rest is in refs
   }, [graph]);
+
+  // Intro: the map spirals in from far out (runs after the renderer effect above).
+  useEffect(() => {
+    if (intro !== 'playing') return;
+    const camera = rendererRef.current?.getCamera();
+    if (!camera) return;
+    if (prefersReducedMotion()) camera.setState(INTRO_END);
+    else void camera.animate(INTRO_END, { duration: INTRO_MS, easing: 'quadraticOut' });
+  }, [graph, intro]);
 
   // Island-to-island links follow the link filter.
   useEffect(() => {

@@ -11,10 +11,13 @@
   --color-muted: #8b929c;
   --color-border: #22262d;
   --color-accent: #56b4e9;
+  /* The coffee button: the largest community's blue (communities[0] in src/graph/style.ts). */
+  --color-bmc: #3987e5;
   --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
-/* Light tokens: only when the viewer has chosen light. */
+/* Light tokens apply only when the viewer picks light (data-theme on <html>); the system
+   preference is ignored. */
 :root[data-theme='light'] {
   --color-bg: #f5f6f8;
   --color-surface: #ffffff;
@@ -22,6 +25,7 @@
   --color-muted: #5b6470;
   --color-border: #d8dde4;
   --color-accent: #1f6fc4;
+  --color-bmc: #2a78d6;
   color-scheme: light;
 }
 

@@ -88,7 +88,7 @@ export function ChatPanel({
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <h2 id={headingId} className="flex items-center gap-2 text-sm font-medium">
-          Ask the graph
+          Ask the Selector
           {mocked && (
             <span className="rounded bg-border px-1.5 py-0.5 text-[0.7rem] font-normal text-fg">
               Demo answers
@@ -178,7 +178,7 @@ export function ChatPanel({
             maxLength={MAX_QUESTION_CHARS}
             rows={2}
             disabled={chat.resting}
-            aria-label="Ask a question about the graph"
+            aria-label="Ask the Selector a question"
             aria-describedby={`${headingId}-hint`}
             placeholder="Ask about an artist or a connection…"
             className="max-h-40 min-h-10 flex-1 resize-none rounded-md border border-border bg-bg px-2.5 py-2 text-sm placeholder:text-muted focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
