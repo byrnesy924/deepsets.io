@@ -190,3 +190,5 @@ infra/**/.terraform/
 infra/**/terraform.tfvars
 infra/**/backend.hcl
 infra/**/*.tfplan
+# Saved plans under any name (they hold config and state values: ARNs, URLs, env vars)
+infra/**/*.plan
