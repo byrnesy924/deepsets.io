@@ -26,7 +26,9 @@ test('keyboard only: search, select, follow a neighbour, close', async ({ page }
   // The header counts appear before the lazy graph chunk; wait for the search box itself.
   await expect(search(page)).toBeVisible();
 
-  // Header first (coffee link, theme toggle), then the search box.
+  // Header first (Source link, coffee link, theme toggle), then the search box.
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: 'Source' })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: /Buy me a coffee/ })).toBeFocused();
   await page.keyboard.press('Tab');
@@ -122,7 +124,6 @@ test('light theme has no axe violations, with the panel and legend open', async 
   await page.goto('/?node=Ben%20UFO');
   await page.getByRole('button', { name: 'Switch to light theme' }).click();
   await expect(panelHeading(page)).toHaveText('Ben UFO');
-  await page.getByRole('button', { name: 'Switch to light theme' }).click();
   await page.getByText('Legend').click();
   await expect(page.getByText('Other communities')).toBeVisible();
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);

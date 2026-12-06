@@ -47,6 +47,16 @@ export default function App() {
               <span aria-hidden className="h-3 w-44 rounded bg-border motion-safe:animate-pulse" />
             )
           )}
+          {/* AGPL section 13: people using the site over a network are offered the source. */}
+          <a
+            href={SOURCE_URL}
+            target="_blank"
+            rel="noreferrer"
+            title="Source code, licensed under AGPL-3.0"
+            className="text-xs text-muted underline underline-offset-2"
+          >
+            Source
+          </a>
           <a
             href="https://buymeacoffee.com/ben_byrnes"
             target="_blank"
