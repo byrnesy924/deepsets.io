@@ -7,6 +7,7 @@ import { CHAT_URL } from '../config';
 import type { GraphPayload } from '../datasource/contract';
 import { buildGraph } from '../graph/buildGraph';
 import { type EdgeFilter, NO_FILTER, filteredNodes, isFilterActive } from '../graph/filters';
+import type { IntroPhase } from '../graph/intro';
 import { computeIslands } from '../graph/islands';
 import { pathSteps, pathThrough, shortestPath } from '../graph/paths';
 import { createSearchIndex } from '../graph/search';
@@ -23,12 +24,12 @@ import { Legend } from './Legend';
 import { PathFinder } from './PathFinder';
 import { SearchBox } from './SearchBox';
 
-type Props = { payload: GraphPayload; theme: ThemeName };
+type Props = { payload: GraphPayload; theme: ThemeName; intro: IntroPhase };
 
 // Debug mode shows the chat's tool calls (contract 6, `?debug=1`).
 const DEBUG = new URLSearchParams(window.location.search).get('debug') === '1';
 
-export default function GraphExplorer({ payload, theme }: Props) {
+export default function GraphExplorer({ payload, theme, intro }: Props) {
   const palette = PALETTES[theme];
   // Built once per payload; theme changes recolour it in place (GraphCanvas).
   const graph = useMemo(() => buildGraph(payload), [payload]);
@@ -199,7 +200,7 @@ export default function GraphExplorer({ payload, theme }: Props) {
           >
             <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />
           </svg>
-          Ask the graph
+          Ask the Selector
           {answering && <span className="ml-auto text-xs text-muted">Answering…</span>}
         </button>
         <ExploreTools
@@ -220,6 +221,7 @@ export default function GraphExplorer({ payload, theme }: Props) {
         filter={filter}
         island={island}
         path={path}
+        intro={intro}
       />
       <Legend graph={graph} palette={palette} />
       {/* Right rail: details and chat side by side. The graph centres selections in the space

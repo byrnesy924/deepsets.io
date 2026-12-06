@@ -8,15 +8,15 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/data/graph.v1.json', (route) => route.fulfill({ json: samplePayload() }));
 });
 
-const chatPanel = (page: Page) => page.getByRole('region', { name: /^Ask the graph/ });
-const input = (page: Page) => page.getByRole('textbox', { name: 'Ask a question about the graph' });
+const chatPanel = (page: Page) => page.getByRole('region', { name: /^Ask the Selector/ });
+const input = (page: Page) => page.getByRole('textbox', { name: 'Ask the Selector a question' });
 const log = (page: Page) => page.getByRole('log', { name: 'Conversation' });
 const panelHeading = (page: Page) =>
   page.getByRole('complementary').getByRole('heading', { level: 2 });
 
 async function openChat(page: Page, url = '/') {
   await page.goto(url);
-  await page.getByRole('button', { name: 'Ask the graph' }).click();
+  await page.getByRole('button', { name: 'Ask the Selector' }).click();
   await expect(input(page)).toBeFocused();
 }
 
@@ -84,11 +84,11 @@ test('Stop keeps the partial answer; Escape closes the chat but keeps the select
   await input(page).focus();
   await page.keyboard.press('Escape');
   await expect(chatPanel(page)).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Ask the graph' })).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Ask the Selector' })).toBeFocused();
   await expect(panelHeading(page)).toHaveText('Skream');
 
   // The conversation survives closing the panel.
-  await page.getByRole('button', { name: 'Ask the graph' }).click();
+  await page.getByRole('button', { name: 'Ask the Selector' }).click();
   await expect(log(page).getByText(/Here is a long answer/)).toBeVisible();
 });
 

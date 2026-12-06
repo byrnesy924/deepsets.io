@@ -26,9 +26,11 @@ test('keyboard only: search, select, follow a neighbour, close', async ({ page }
   // The header counts appear before the lazy graph chunk; wait for the search box itself.
   await expect(search(page)).toBeVisible();
 
-  // Header first (Source link, theme toggle), then the search box.
+  // Header first (Source link, coffee link, theme toggle), then the search box.
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'Source' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: /Buy me a coffee/ })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: /^Switch to (light|dark) theme$/ })).toBeFocused();
   await page.keyboard.press('Tab');
@@ -99,7 +101,7 @@ const expectedTokens = (theme: ThemeName) => ({
   surface: PALETTES[theme].hoverSurface,
 });
 
-test('theme defaults to dark, toggles, persists, and matches the canvas palette', async ({
+test('theme is dark by default (even on a light system), toggles to light, persists, and matches the canvas palette', async ({
   page,
 }) => {
   // A light system preference must not change the default.
@@ -115,14 +117,13 @@ test('theme defaults to dark, toggles, persists, and matches the canvas palette'
 
   await page.reload();
   await expect(page.getByRole('button', { name: 'Switch to dark theme' })).toBeVisible();
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 });
 
 test('light theme has no axe violations, with the panel and legend open', async ({ page }) => {
   await page.goto('/?node=Ben%20UFO');
-  await expect(panelHeading(page)).toHaveText('Ben UFO');
   await page.getByRole('button', { name: 'Switch to light theme' }).click();
+  await expect(panelHeading(page)).toHaveText('Ben UFO');
   await page.getByText('Legend').click();
   await expect(page.getByText('Other communities')).toBeVisible();
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);

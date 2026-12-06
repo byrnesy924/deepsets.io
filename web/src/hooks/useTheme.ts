@@ -21,7 +21,7 @@ function storeTheme(theme: ThemeName): void {
   }
 }
 
-/** The stored choice, else dark. The operating system's preference is deliberately ignored. */
+/** The stored choice, else dark: light is opt-in via the toggle, whatever the system prefers. */
 export function initialTheme(): ThemeName {
   return storedTheme() ?? 'dark';
 }
@@ -31,7 +31,10 @@ export function applyThemeToDocument(theme: ThemeName): void {
   document.documentElement.dataset.theme = theme;
 }
 
-/** The current theme and a toggle. Dark until the viewer picks; the pick is remembered on this device. */
+/**
+ * The current theme and a toggle. Dark until the viewer picks light; the pick is remembered on
+ * this device.
+ */
 export function useTheme(): [ThemeName, () => void] {
   const [theme, setTheme] = useState<ThemeName>(initialTheme);
 

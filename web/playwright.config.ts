@@ -9,9 +9,23 @@ const CI = !!process.env.CI;
 // Locally: the installed Microsoft Edge (channel 'msedge'), no browser download needed. In CI
 // (Linux runners): Playwright's bundled Chromium. SwiftShader gives headless runs a software
 // WebGL implementation for Sigma either way.
+// Tests start as returning visitors (no first-visit welcome popup); welcome.spec.ts opts out.
+const returningVisitor = (port: number) => ({
+  cookies: [],
+  origins: [
+    {
+      origin: `http://localhost:${port}`,
+      localStorage: [{ name: 'deepsets-welcomed', value: '1' }],
+    },
+  ],
+});
+
 const browser = {
   ...devices[CI ? 'Desktop Chrome' : 'Desktop Edge'],
   ...(CI ? {} : { channel: 'msedge' }),
+  // The intro zoom and camera flights would make every test wait on an animation; the code
+  // jumps instead under reduced motion (the animation itself is checked by eye).
+  contextOptions: { reducedMotion: 'reduce' as const },
   launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] },
 };
 
@@ -29,14 +43,22 @@ export default defineConfig({
       // Behaviour tests on the dev server.
       name: 'app',
       testIgnore: /production\.spec\.ts/,
-      use: { ...browser, baseURL: `http://localhost:${DEV_PORT}` },
+      use: {
+        ...browser,
+        baseURL: `http://localhost:${DEV_PORT}`,
+        storageState: returningVisitor(DEV_PORT),
+      },
     },
     {
       // The production build under the production security headers (vite preview).
       // Needs `npm run build` first.
       name: 'production',
       testMatch: /production\.spec\.ts/,
-      use: { ...browser, baseURL: `http://localhost:${PREVIEW_PORT}` },
+      use: {
+        ...browser,
+        baseURL: `http://localhost:${PREVIEW_PORT}`,
+        storageState: returningVisitor(PREVIEW_PORT),
+      },
     },
   ],
   webServer: [
