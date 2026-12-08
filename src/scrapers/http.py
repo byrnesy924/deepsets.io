@@ -1,0 +1,160 @@
+"""One polite HTTP client for every scraper.
+
+- Honest User-Agent, no cookies, no browser imitation.
+- Obeys robots.txt (fetched once per client): a disallowed URL is never requested.
+- Waits ``min_delay`` + random jitter between requests (robots ``Crawl-delay`` if larger).
+- 429 / 5xx: backs off (30 s, 60 s, 120 s by default), then gives up and reports it.
+- Five 403s in a row raise ``BlockedError``: the site is refusing us, so the run stops.
+
+``sleep``, ``clock`` and the session are injectable, so tests run instantly and offline. On
+AWS the state machine does the waiting instead (docs/web_scraper_design.md).
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+from urllib.robotparser import RobotFileParser
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = "deepsets-boiler-room-scraper/1.0 (hobby research project; +https://map.deepsets.io)"
+
+
+class BlockedError(RuntimeError):
+    """Too many 403s in a row: stop the run rather than keep knocking."""
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    url: str
+    fetched_at: datetime
+    http_status: int | None
+    outcome: str  # ok, not_found, blocked, rate_limited, error, disallowed
+    body: bytes | None = None
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "ok"
+
+
+class PoliteClient:
+    def __init__(
+        self,
+        *,
+        user_agent: str = USER_AGENT,
+        min_delay: float = 8.0,
+        jitter: float = 4.0,
+        backoffs: tuple[float, ...] = (30.0, 60.0, 120.0),
+        max_consecutive_403: int = 5,
+        timeout: float = 30.0,
+        session: requests.Session | None = None,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        now=lambda: datetime.now(UTC),
+        rng: random.Random | None = None,
+    ):
+        self.user_agent = user_agent
+        self.min_delay = min_delay
+        self.jitter = jitter
+        self.backoffs = backoffs
+        self.max_consecutive_403 = max_consecutive_403
+        self.timeout = timeout
+        self.session = session or requests.Session()
+        self.session.headers.update({"User-Agent": user_agent})
+        self._sleep, self._clock, self._now = sleep, clock, now
+        self._rng = rng or random.Random()
+        self._last_request: float | None = None
+        self._consecutive_403 = 0
+        self._robots: dict[str, RobotFileParser] = {}
+        self.requests_made = 0
+
+    # ------------------------------------------------------------ robots.txt
+
+    def _robots_for(self, url: str) -> RobotFileParser:
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if origin not in self._robots:
+            parser = RobotFileParser()
+            self._wait_turn()
+            try:
+                response = self.session.get(f"{origin}/robots.txt", timeout=self.timeout)
+                lines = response.text.splitlines() if response.status_code == 200 else []
+            except requests.RequestException as exc:
+                logger.warning("robots.txt unavailable for %s: %s", origin, exc)
+                lines = []
+            parser.parse(lines)
+            self._robots[origin] = parser
+            delay = parser.crawl_delay(self.user_agent)
+            if delay and float(delay) > self.min_delay:
+                self.min_delay = float(delay)
+        return self._robots[origin]
+
+    def allowed(self, url: str) -> bool:
+        return self._robots_for(url).can_fetch(self.user_agent, url)
+
+    # ------------------------------------------------------------ requests
+
+    def _wait_turn(self) -> None:
+        if self._last_request is not None:
+            gap = self.min_delay + self._rng.uniform(0, self.jitter)
+            remaining = self._last_request + gap - self._clock()
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request = self._clock()
+        self.requests_made += 1
+
+    def get(self, url: str) -> FetchResult:
+        return self._request("GET", url)
+
+    def post(self, url: str, data: dict, headers: dict | None = None) -> FetchResult:
+        return self._request("POST", url, data=data, headers=headers)
+
+    def _request(self, method: str, url: str, **kwargs) -> FetchResult:
+        if not self.allowed(url):
+            return FetchResult(url, self._now(), None, "disallowed")
+        attempts = len(self.backoffs) + 1
+        for attempt in range(attempts):
+            self._wait_turn()
+            fetched_at = self._now()
+            try:
+                response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            except requests.RequestException as exc:
+                result = FetchResult(url, fetched_at, None, "error", error=str(exc))
+            else:
+                result = self._classify(url, fetched_at, response)
+            if result.outcome not in ("rate_limited", "error") or attempt == attempts - 1:
+                return result
+            wait = self.backoffs[attempt]
+            logger.warning(
+                "%s (%s) on %s; backing off %.0f s",
+                result.outcome,
+                result.error or result.http_status,
+                url,
+                wait,
+            )
+            self._sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _classify(self, url: str, fetched_at: datetime, response) -> FetchResult:
+        status = response.status_code
+        if status == 403:
+            self._consecutive_403 += 1
+            if self._consecutive_403 >= self.max_consecutive_403:
+                raise BlockedError(f"{self._consecutive_403} consecutive 403s; last: {url}")
+            return FetchResult(url, fetched_at, status, "blocked")
+        self._consecutive_403 = 0
+        if status == 200:
+            return FetchResult(url, fetched_at, status, "ok", body=response.content)
+        if status == 404:
+            return FetchResult(url, fetched_at, status, "not_found")
+        if status == 429:
+            return FetchResult(url, fetched_at, status, "rate_limited")
+        return FetchResult(url, fetched_at, status, "error", error=f"HTTP {status}")

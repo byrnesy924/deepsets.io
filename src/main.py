@@ -12,12 +12,13 @@ import logging
 
 import graphistry
 
-from src.clean_br_data import clean_data
+from src.clean_br_data import clean_data, load_no_split_names
 from src.genre_download_script import discogs_functional_flow, spotify_functional_flow
 from src.network_analytics import assign_communities, create_edglist, register_graphistry
+from src.scrapers.track_parser import parse_bronze_set_lists
 from src.silver import write_silver_run
 from src.silver_quality import format_failures
-from src.utils.data_loading import PATHS, load_raw_tracklists
+from src.utils.data_loading import PATHS, load_bronze_set_lists, load_raw_tracklists
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -36,20 +37,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--raw-source",
         default=PATHS.raw.tracklist_1001_set_lists,
-        help="Path or URI of scraped set lists (default: PATHS.raw.tracklist_1001_set_lists)",
+        help=(
+            "Path or URI of scraped set lists (default: PATHS.raw.tracklist_1001_set_lists), "
+            "or 'bronze' for the bronze current view in data/raw/bronze/"
+        ),
+    )
+    parser.add_argument(
+        "--write-silver",
+        action="store_true",
+        help=(
+            "required with --raw-source bronze: allow a new silver run from bronze data. "
+            "Check first with: uv run python -m src.check_bronze_clean"
+        ),
     )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if str(args.raw_source) == "bronze" and not args.write_silver:
+        raise SystemExit(
+            "Bronze data would become a new silver run. Check it first (writes nothing): "
+            "uv run python -m src.check_bronze_clean; then rerun with --write-silver."
+        )
     register_graphistry()
 
-    raw_df = load_raw_tracklists(args.raw_source)
+    parsed_tracks = None
+    if str(args.raw_source) == "bronze":
+        raw_df, inputs = load_bronze_set_lists()
+        # Parse the track strings of exactly these rows (never a stale tracks_parsed file).
+        parsed_tracks = parse_bronze_set_lists(raw_df, load_no_split_names())
+        parsed_tracks.to_parquet(PATHS.processed.tracks_parsed, index=False)
+    else:
+        raw_df, inputs = load_raw_tracklists(args.raw_source), [args.raw_source]
     logger.info(f"Loaded raw tracklists: {raw_df.shape}")
-    df = clean_data(raw_df, save_visualisation=True)
+    df = clean_data(raw_df, save_visualisation=True, parsed_tracks=parsed_tracks)
     # Versioned silver snapshot (input to src.export_web_graph); legacy parquet still written.
-    silver_run, written = write_silver_run(df, inputs=[args.raw_source])
+    silver_run, written = write_silver_run(df, inputs=inputs)
     print(f"Silver run={silver_run.run_id} ({'written' if written else 'unchanged, reused'})")
     if warnings := format_failures(silver_run.manifest.get("quality", {}).get("checks", [])):
         print(f"Silver quality warnings:\n{warnings}")

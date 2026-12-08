@@ -268,12 +268,99 @@ def _plot_histograms(
         fig_tail.savefig(PATHS.images.similarity_histogram_tail)
 
 
+PARSED_KEYS = ["set_id", "track_position"]
+FRAME_KEYS = ["set_id", "Number"]  # the same keys, legacy names
+PARSED_TRUSTED = ("high", "medium")  # low-confidence parses keep the regex path
+FEATURED_SEP = " | "  # FeaturedArtists holds every "ft." name, for display only (not a node)
+
+
+def _as_list(value) -> list:
+    """A list cell (list, numpy array from parquet) as a list; missing -> []."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return []
+    return list(value)
+
+
+def _unique(*cells) -> list[str]:
+    """The names of every cell, in order, without blanks or repeats."""
+    seen = []
+    for name in (n for cell in cells for n in _as_list(cell)):
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _fill_name_columns(df: pd.DataFrame, prefix: str, mask: pd.Series, lists: pd.Series) -> None:
+    """Overwrite ``prefix0..N`` on the ``mask`` rows with each row's names (NaN past the end)."""
+    width = max([len(v) for v in lists[mask]] or [0])
+    existing = df.filter(regex=rf"^{prefix}\d+$").shape[1]
+    for i in range(max(width, existing)):
+        col = f"{prefix}{i}"
+        if col not in df.columns:
+            df[col] = pd.Series(np.nan, index=df.index, dtype="object")
+        df.loc[mask, col] = [v[i] if i < len(v) else np.nan for v in lists[mask]]
+
+
+def apply_parsed_tracks(df: pd.DataFrame, parsed: pd.DataFrame) -> pd.DataFrame:
+    """Use the track processor's output (``src.scrapers.track_parser``) where it is trusted.
+
+    ``df`` is the clean job's frame after the regex split; it needs ``set_id`` (bronze input)
+    and ``Number`` (the bronze ``track_position``). For rows with a high/medium parse, the
+    artist columns (main artists only), the remixer columns and ``TrackName`` (title plus its
+    version) come from the parse, which reads the site's own artist links instead of splitting
+    on "&". Other rows keep the regex result.
+
+    Adds ``FeaturedArtists`` (the "ft." names joined by ``FEATURED_SEP``; NaN if none). They
+    are not artist columns, so they never become graph nodes or edges, but they stay on the
+    row for display (e.g. an edge's track details). Adds ``track_parse_confidence`` (NaN
+    where the parse wasn't used).
+    """
+    if not set(FRAME_KEYS) <= set(df.columns) or parsed is None or parsed.empty:
+        return df
+    trusted = parsed[parsed["confidence"].isin(PARSED_TRUSTED)].drop_duplicates(PARSED_KEYS)
+    cols = ["title", "version_raw", "artists", "featured_artists", "remixers", "confidence"]
+    keyed = (
+        df[FRAME_KEYS]
+        .astype({"Number": "int64"})
+        .merge(trusted[PARSED_KEYS + cols], how="left", left_on=FRAME_KEYS, right_on=PARSED_KEYS)
+    )
+    keyed.index = df.index  # a left merge on unique keys keeps df's row order
+    mask = keyed["confidence"].notna()
+    if not mask.any():
+        return df
+
+    df = df.copy()
+    artists = keyed["artists"].map(_unique)
+    featured = pd.Series(
+        [
+            [n for n in _unique(f) if n not in a]
+            for a, f in zip(artists, keyed["featured_artists"], strict=True)
+        ],
+        index=df.index,
+    )
+    remixers = keyed["remixers"].map(_unique)
+    _fill_name_columns(df, "Artist", mask, artists)
+    _fill_name_columns(df, "RemixOrEdit", mask, remixers)
+    version = keyed["version_raw"].fillna("")
+    title = keyed["title"].where(version == "", keyed["title"] + " (" + version + ")")
+    df.loc[mask, "TrackName"] = title[mask]
+    df.loc[mask, "RemixOrEdit"] = remixers[mask].map(lambda r: " & ".join(r) if r else np.nan)
+    df["FeaturedArtists"] = featured.map(lambda f: FEATURED_SEP.join(f) if f else np.nan)
+    df["FeaturedArtists"] = df["FeaturedArtists"].where(mask)
+    df["track_parse_confidence"] = keyed["confidence"]
+    return df
+
+
 def clean_data(
     df: pd.DataFrame,
     save_visualisation: bool = True,
     no_split_names: list[str] | None = None,
     merge_overrides: pd.DataFrame | None = None,
+    parsed_tracks: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
+    """Clean the raw set lists. With ``parsed_tracks`` (the track processor's output, keyed
+    ``set_id`` + ``track_position``), trusted parses replace the regex artist / remixer split;
+    see ``apply_parsed_tracks``."""
     # Work on a copy with a clean index (main.py concatenates per-set frames, which repeats index
     # values and would make the column merges below multiply rows).
     df = df.reset_index(drop=True).copy()
@@ -310,6 +397,10 @@ def clean_data(
         ],
         axis=1,
     )
+    if parsed_tracks is not None:
+        df = apply_parsed_tracks(df, parsed_tracks)
+        used = int(df.get("track_parse_confidence", pd.Series(dtype=object)).notna().sum())
+        print(f"Track processor used for {used}/{len(df)} rows; the rest use the regex split.")
 
     # Unknown artists/tracks become NaN so they never form a node
     name_cols = ["Artist", "DJ", "TrackName", "RemixOrEdit", *df.filter(regex=ARTIST_COL_REGEX)]

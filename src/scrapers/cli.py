@@ -1,0 +1,503 @@
+"""Run the scraper locally: discover -> plan -> fetch -> parse -> quality -> commit.
+
+    uv run python -m src.scrapers.cli run --platform BoilerRoom --dry-run
+    uv run python -m src.scrapers.cli run --platform BoilerRoom [--max-fetches 150]
+    uv run python -m src.scrapers.cli run --platform Mixmag KioskRadio     # several, in turn
+    uv run python -m src.scrapers.cli run --platform all                    # every platform
+    uv run python -m src.scrapers.cli seed-cache --platform BoilerRoom   # one-off migration
+    uv run python -m src.scrapers.cli reparse --platform BoilerRoom      # after a parser change
+
+Output: the bronze layout under ``data/raw/bronze/`` (docs/web_scraper_design.md). Each step
+is a function taking a ``BronzeStore`` and a client, so tests drive it with fakes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import logging
+import sys
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pandas as pd
+
+from src.scrapers import recheck
+from src.scrapers.bronze_store import QUALITY, BronzeStore, RunRef, compact_ts
+from src.scrapers.http import BlockedError, PoliteClient
+from src.scrapers.models import (
+    BRONZE_SCHEMA_VERSION,
+    FetchLogRow,
+    IndexEntry,
+    ParsedSet,
+    Platform,
+)
+from src.scrapers.platforms import get_platforms
+from src.scrapers.quality import run_checks
+from src.scrapers.sites import onethousandone as site
+from src.storage import LocalStorage
+from src.utils.data_loading import PATHS
+
+logger = logging.getLogger(__name__)
+
+MAX_CONSECUTIVE_CHALLENGES = 5  # bot-check pages in a row: stop, like repeated 403s
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass
+class RunResult:
+    run: RunRef
+    committed: bool
+    quality: dict
+    counts: dict
+
+
+def _git() -> dict:
+    from src.silver import git_revision  # lazy: keeps the scraper import light
+
+    return git_revision()
+
+
+def write_run(
+    store: BronzeStore,
+    run: RunRef,
+    *,
+    mode: str,
+    started_at: datetime,
+    parsed: list[ParsedSet],
+    fetch_log: list[FetchLogRow],
+    index_rows: list,
+    discovered: int | None,
+    aborted: str | None = None,
+    discovery_stop: str | None = None,
+    now=_now,
+) -> RunResult:
+    """Write a run's tables and quality report; commit it only if no critical check failed."""
+    quality = run_checks(
+        mode=mode,
+        discovered=discovered,
+        fetch_log=fetch_log,
+        parsed=parsed,
+        aborted=aborted,
+        discovery_stop=discovery_stop,
+    )
+    files = {
+        "set_index": store.write_table(run, "set_index", index_rows),
+        "fetch_log": store.write_table(run, "fetch_log", fetch_log),
+        "sets": store.write_table(run, "sets", [p.set_row for p in parsed]),
+        "set_links": store.write_table(run, "set_links", [lk for p in parsed for lk in p.links]),
+        "tracklists": store.write_table(run, "tracklists", [t for p in parsed for t in p.tracks]),
+    }
+    store.write_json(run, QUALITY, quality)
+    counts = {
+        "discovered": discovered,
+        "discoveryStopReason": discovery_stop,
+        "fetched": sum(f.outcome == "ok" for f in fetch_log),
+        "fetchFailed": sum(f.outcome not in ("ok", "cache") for f in fetch_log),
+        "fromCache": sum(f.outcome == "cache" for f in fetch_log),
+        "parsed": len(parsed),
+        "tracks": sum(len(p.tracks) for p in parsed),
+    }
+    committed = quality["status"] == "pass"
+    if committed:
+        manifest = {
+            "bronzeSchemaVersion": BRONZE_SCHEMA_VERSION,
+            "runId": run.run_id,
+            "mode": mode,
+            "site": run.site,
+            "platform": run.platform,
+            "startedAt": started_at.isoformat(),
+            "finishedAt": now().isoformat(),
+            **_git(),
+            "parserVersion": site.PARSER_VERSION,
+            "counts": counts,
+            "quality": {"status": quality["status"], "warnings": quality["warnings"]},
+            "files": files,
+        }
+        store.commit(run, manifest)
+    else:
+        failed = [
+            c["name"] for c in quality["checks"] if c["level"] == "critical" and not c["passed"]
+        ]
+        logger.error("Quality failed (%s); run %s NOT committed", ", ".join(failed), run.run_id)
+    return RunResult(run, committed, quality, counts)
+
+
+def _stored(store: BronzeStore, platform: Platform) -> dict[str, recheck.StoredSet]:
+    current = store.current_view(platform.site, platform.platform)["sets"]
+    history = store.all_rows(platform.site, platform.platform, "sets")
+    return recheck.stored_sets(history, current)
+
+
+def backlog(store: BronzeStore, platform: Platform, exclude: set[str]) -> list[IndexEntry]:
+    """Sets found by an earlier discovery (any committed run's ``set_index``) that bronze
+    still has no parse for, minus ``exclude``. Lets a run fetch them without walking the
+    listing again: the walk can be cut short by the site's access limit or the fetch cap."""
+    rows = store.all_rows(platform.site, platform.platform, "set_index")
+    if rows.empty:
+        return []
+    rows = (
+        rows[~rows["set_id"].isin(exclude)]
+        .sort_values("run_id")
+        .drop_duplicates("set_id", keep="last")
+    )
+
+    def value(v):
+        return None if pd.isna(v) else v
+
+    return [
+        IndexEntry(
+            site=r.site,
+            platform=r.platform,
+            site_set_id=r.site_set_id,
+            set_url=r.set_url,
+            set_title=value(r.set_title) or "",
+            listing_set_date=value(r.listing_set_date),
+            listing_ided_count=None if pd.isna(r.listing_ided_count) else int(r.listing_ided_count),
+            listing_track_count=(
+                None if pd.isna(r.listing_track_count) else int(r.listing_track_count)
+            ),
+            has_youtube=False,
+            has_soundcloud=False,
+        )
+        for r in rows.itertuples(index=False)
+    ]
+
+
+def plan_run(
+    store: BronzeStore,
+    client,
+    platform: Platform,
+    *,
+    force: frozenset[str] = frozenset(),
+    max_fetches: int = recheck.DEFAULT_MAX_FETCHES,
+    listing_count: int = site.FULL_LISTING_COUNT,
+    now=_now,
+    discovery: site.Discovery | None = None,
+) -> tuple[list[recheck.Decision], site.Discovery]:
+    """Discover (unless a ``discovery`` is given, e.g. from a saved index page), add the
+    backlog, and apply the recheck rules."""
+    stored = _stored(store, platform)
+    if discovery is None:
+        discovery = site.discover(client, platform, count=listing_count)
+    if not discovery.complete:
+        logger.warning(
+            "Listing incomplete (%s) after %d sets",
+            discovery.stop_reason,
+            len(discovery.entries),
+        )
+    found = {e.set_id for e in discovery.entries}
+    entries = discovery.entries + backlog(store, platform, exclude=found | set(stored))
+    decisions = recheck.plan(entries, stored, now(), force=force, max_fetches=max_fetches)
+    return decisions, discovery
+
+
+def scrape(
+    store: BronzeStore,
+    client,
+    platform: Platform,
+    *,
+    force: frozenset[str] = frozenset(),
+    max_fetches: int = recheck.DEFAULT_MAX_FETCHES,
+    listing_count: int = site.FULL_LISTING_COUNT,
+    now=_now,
+) -> RunResult:
+    started_at = now()
+    run = RunRef(platform.site, platform.platform, compact_ts(started_at))
+    decisions, discovery = plan_run(
+        store,
+        client,
+        platform,
+        force=force,
+        max_fetches=max_fetches,
+        listing_count=listing_count,
+        now=now,
+    )
+    todo = [d for d in decisions if d.to_fetch]
+    logger.info(
+        "Run %s: %d sets listed (%s), %d to fetch",
+        run.run_id,
+        len(discovery.entries),
+        discovery.stop_reason,
+        len(todo),
+    )
+
+    parsed, fetch_log = [], []
+    challenges = 0
+    aborted = None
+    for i, decision in enumerate(todo, start=1):
+        ref = decision.ref
+        try:
+            result = client.get(ref.set_url)
+        except BlockedError as exc:
+            aborted = str(exc)
+            logger.error("Stopping: %s", exc)
+            fetch_log.append(
+                FetchLogRow(ref.set_id, ref.set_url, now(), 403, "blocked", None, None, None)
+            )
+            break
+        if result.ok and site.is_challenge_page(result.body.decode("utf-8", "replace")):
+            result = replace(result, outcome="challenge", body=None)
+            challenges += 1
+        elif result.ok:
+            challenges = 0
+        key = sha = size = None
+        if result.ok:
+            key = store.put_html(ref.site, ref.site_set_id, result.fetched_at, result.body)
+            sha, size = hashlib.sha256(result.body).hexdigest(), len(result.body)
+            parsed.append(
+                site.parse(
+                    result.body.decode("utf-8", "replace"),
+                    ref,
+                    source_html_key=key,
+                    fetched_at=result.fetched_at,
+                    parsed_at=now(),
+                )
+            )
+        fetch_log.append(
+            FetchLogRow(
+                ref.set_id,
+                ref.set_url,
+                result.fetched_at,
+                result.http_status,
+                result.outcome,
+                key,
+                sha,
+                size,
+            )
+        )
+        logger.info("[%d/%d] %s %s (%s)", i, len(todo), result.outcome, ref.set_id, decision.reason)
+        if challenges >= MAX_CONSECUTIVE_CHALLENGES:
+            aborted = f"{challenges} bot-check pages in a row"
+            logger.error("Stopping: %s; the site is refusing us", aborted)
+            break
+
+    index_rows = [d.index_row(started_at) for d in decisions]
+    return write_run(
+        store,
+        run,
+        mode="incremental",
+        started_at=started_at,
+        parsed=parsed,
+        fetch_log=fetch_log,
+        index_rows=index_rows,
+        discovered=len(discovery.entries),
+        aborted=aborted,
+        discovery_stop=discovery.stop_reason,
+        now=now,
+    )
+
+
+def seed_index(store: BronzeStore, platform: Platform, index_file: Path, *, now=_now) -> RunResult:
+    """Record every set on a saved, fully scrolled listing page (no requests). The sets join
+    the backlog, so later runs fetch them without walking the live listing."""
+    started_at = now()
+    run = RunRef(platform.site, platform.platform, compact_ts(started_at))
+    html = Path(index_file).read_bytes().decode("utf-8", "replace")
+    discovery = site.Discovery(site.parse_index(html, platform.platform), "saved_index")
+    decisions, _ = plan_run(store, None, platform, max_fetches=0, now=now, discovery=discovery)
+    logger.info("Saved index %s: %d sets", index_file, len(discovery.entries))
+    return write_run(
+        store,
+        run,
+        mode="seed_index",
+        started_at=started_at,
+        parsed=[],
+        fetch_log=[],
+        index_rows=[d.index_row(started_at) for d in decisions],
+        discovered=len(discovery.entries),
+        discovery_stop=discovery.stop_reason,
+        now=now,
+    )
+
+
+def seed_cache(store: BronzeStore, platform: Platform, cache_dir: Path, *, now=_now) -> RunResult:
+    """One-off migration of the legacy HTML cache (cp1252, name-keyed) into bronze."""
+    started_at = now()
+    run = RunRef(platform.site, platform.platform, compact_ts(started_at))
+    newest: dict[str, tuple[datetime, str, object]] = {}
+    skipped = 0
+    for path in sorted(Path(cache_dir).glob("*.html")):
+        html = path.read_bytes().decode("cp1252", "replace")
+        url = site.canonical_url(html)
+        if url is None or "/tracklist/" not in url:
+            skipped += 1
+            logger.warning("No canonical tracklist URL in %s; skipped", path.name)
+            continue
+        if site.is_challenge_page(html):
+            skipped += 1
+            logger.warning("Bot-check page cached for %s; skipped (will be fetched)", path.name)
+            continue
+        ref = site.set_ref_from_url(url, platform.platform)
+        fetched_at = datetime.fromtimestamp(path.stat().st_mtime, UTC).replace(microsecond=0)
+        if ref.set_id not in newest or fetched_at > newest[ref.set_id][0]:
+            newest[ref.set_id] = (fetched_at, html, ref)
+
+    parsed, fetch_log = [], []
+    for fetched_at, html, ref in newest.values():
+        data = html.encode("utf-8")
+        key = store.put_html(ref.site, ref.site_set_id, fetched_at, data)
+        p = site.parse(html, ref, source_html_key=key, fetched_at=fetched_at, parsed_at=now())
+        if site.cache_lost_characters(p):
+            p = replace(
+                p,
+                set_row=replace(
+                    p.set_row, parse_warnings=[*p.set_row.parse_warnings, "cache_encoding_lossy"]
+                ),
+            )
+        parsed.append(p)
+        fetch_log.append(
+            FetchLogRow(
+                ref.set_id,
+                ref.set_url,
+                fetched_at,
+                None,
+                "cache",
+                key,
+                hashlib.sha256(data).hexdigest(),
+                len(data),
+            )
+        )
+    logger.info("Seeding %d sets from %s (%d files skipped)", len(parsed), cache_dir, skipped)
+    return write_run(
+        store,
+        run,
+        mode="seed",
+        started_at=started_at,
+        parsed=parsed,
+        fetch_log=fetch_log,
+        index_rows=[],
+        discovered=None,
+        now=now,
+    )
+
+
+def reparse(store: BronzeStore, platform: Platform, *, now=_now) -> RunResult:
+    """Parse every set's newest stored page with the current parser (no requests)."""
+    started_at = now()
+    run = RunRef(platform.site, platform.platform, compact_ts(started_at))
+    current = store.current_view(platform.site, platform.platform)["sets"]
+    parsed = []
+    for row in current.itertuples(index=False):
+        key = store.html_keys(row.site, row.site_set_id)[-1]
+        ref = site.set_ref_from_url(row.set_url, row.platform)
+        fetched_at = store.fetched_at_from_key(key)
+        p = site.parse(
+            store.read_html(key), ref, source_html_key=key, fetched_at=fetched_at, parsed_at=now()
+        )
+        if key == row.source_html_key and "cache_encoding_lossy" in list(row.parse_warnings):
+            p = replace(
+                p,
+                set_row=replace(
+                    p.set_row, parse_warnings=[*p.set_row.parse_warnings, "cache_encoding_lossy"]
+                ),
+            )
+        parsed.append(p)
+    return write_run(
+        store,
+        run,
+        mode="reparse",
+        started_at=started_at,
+        parsed=parsed,
+        fetch_log=[],
+        index_rows=[],
+        discovered=None,
+        now=now,
+    )
+
+
+# ---------------------------------------------------------------- command line
+
+
+def _print_plan(decisions: list[recheck.Decision], discovery: site.Discovery) -> None:
+    by_reason = Counter((d.action, d.reason) for d in decisions)
+    print(
+        f"{len(discovery.entries)} sets in the listing (listing: {discovery.stop_reason}); "
+        f"{len(decisions)} sets considered (incl. stored and backlog)"
+    )
+    for (action, reason), n in sorted(by_reason.items()):
+        print(f"  {action:8} {reason:16} {n}")
+    todo = [d for d in decisions if d.to_fetch]
+    for d in todo[:15]:
+        print(f"  -> {d.action} {d.ref.set_id} ({d.reason})")
+    if len(todo) > 15:
+        print(f"  ... and {len(todo) - 15} more")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "seed-cache", "seed-index", "reparse"):
+        p = sub.add_parser(name)
+        p.add_argument(
+            "--platform",
+            nargs="+",
+            default=["BoilerRoom"],
+            help="platform name(s) from src/scrapers/platforms.py, or 'all'",
+        )
+        p.add_argument("--root", type=Path, default=PATHS.raw.dir, help="bronze root folder")
+    run_p = sub.choices["run"]
+    run_p.add_argument("--max-fetches", type=int, default=recheck.DEFAULT_MAX_FETCHES)
+    run_p.add_argument("--force", nargs="*", default=[], help="set ids to re-fetch regardless")
+    run_p.add_argument("--dry-run", action="store_true", help="discover and plan only")
+    run_p.add_argument(
+        "--listing-count",
+        type=int,
+        default=site.FULL_LISTING_COUNT,
+        help="newest sets to list in the one listing request (default: all of them)",
+    )
+    sub.choices["seed-cache"].add_argument(
+        "--cache-dir", type=Path, default=PATHS.scraper_cache.tracklist_html_dir
+    )
+    sub.choices["seed-index"].add_argument(
+        "--index-file", type=Path, default=PATHS.scraper_cache.boiler_room_index_html
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    platforms = get_platforms(args.platform)
+    if args.command in ("seed-cache", "seed-index") and len(platforms) != 1:
+        parser.error(f"{args.command} takes one platform")
+    store = BronzeStore(LocalStorage(args.root))
+    client = PoliteClient() if args.command == "run" else None  # one client: one crawl delay
+    ok = True
+    for platform in platforms:
+        if len(platforms) > 1:
+            print(f"== {platform.platform} ({platform.index_url})")
+        ok &= _run_command(args, store, client, platform)
+    if client is not None:
+        print(f"{client.requests_made} requests made")
+    return 0 if ok else 1
+
+
+def _run_command(args, store: BronzeStore, client, platform: Platform) -> bool:
+    if args.command == "seed-cache":
+        result = seed_cache(store, platform, args.cache_dir)
+    elif args.command == "seed-index":
+        result = seed_index(store, platform, args.index_file)
+    elif args.command == "reparse":
+        result = reparse(store, platform)
+    else:
+        force = frozenset(f if ":" in f else f"{platform.site}:{f}" for f in args.force)
+        options = dict(
+            force=force,
+            max_fetches=args.max_fetches,
+            listing_count=args.listing_count,
+        )
+        if args.dry_run:
+            decisions, discovery = plan_run(store, client, platform, **options)
+            _print_plan(decisions, discovery)
+            return True
+        result = scrape(store, client, platform, **options)
+    status = "committed" if result.committed else "NOT committed (quality failed)"
+    print(f"Run {result.run.run_id}: {status}; {result.counts}")
+    return result.committed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
