@@ -356,8 +356,23 @@ The front end never computes edges, communities or positions. If a feature needs
 | `GET /communities/{key}` | one island's nodes and internal edges | zooming into an island |
 | `GET /nodes/{id}/neighbourhood?depth=1` | ego graph | selection, chat focus |
 | `GET /graph?from=YYYY-MM-DD&to=YYYY-MM-DD` | edges re-weighted over the date range; positions from the base map | time filter (README TODO 10) |
+| `GET /edges/plays?type=&source=&target=` | plays (date, DJ, artist, track) behind one edge, paged | edge click, stage 9 |
+| `POST /edges/plays:batch` | plays for up to 50 edges | path songs, stage 9 |
 | `POST /chat` | streamed answer (SSE), see part 6 | GraphRAG chat |
 | `POST /chat/feedback` | `204`, see part 6.5 | thumbs up / down |
+
+**Edge plays (proposed, stage 9):** the plays behind one edge, so the front end can show why two
+artists are linked.
+- `GET` takes `type`, `source`, `target` (the edge's identity in the graph), optional `limit`
+  (default 50) and `cursor`. `POST …:batch` takes `{ edges: [{type, source, target}], limit }`
+  (≤ 50 edges, per-edge `limit` default 20) and returns `{ results: [...] }`, one per edge in
+  request order.
+- Response per edge: `{ graphVersion, edge: {type, source, target}, total, plays: [...], nextCursor? }`.
+  `total` equals the edge's `weight` in that graph version.
+- Play: `{ date, dj: string[], artist, track, remixer?, position?, setKey? }`, newest first. `dj`
+  has several names for a joint set. A set has no id in the data, so it is DJ + date (`setKey` is
+  optional, for grouping).
+- Immutable per `graphVersion`, with an `ETag`. An edge not in that version returns `404`.
 
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.
@@ -395,7 +410,8 @@ The front end owns rendering and never interprets the user's text: all reading c
     "selectedNode": "Ben UFO",
     "island": 39,
     "filter": { "types": ["b2b"], "minWeight": 1 },
-    "path": { "from": "Ben UFO", "to": "Skrillex", "nodes": ["Ben UFO", "…", "Skrillex"] }
+    "path": { "from": "Ben UFO", "to": "Skrillex", "nodes": ["Ben UFO", "…", "Skrillex"] },
+    "selectedEdge": { "type": "played", "source": "Ben UFO", "target": "Joy Orbison" }  // added with stage 9
   }
 }
 ```
@@ -409,6 +425,7 @@ presses Send, never derived from the user's text.
 | `island` | the island picked in the Islands list | none picked |
 | `filter` | link types shown and "linked at least N times" | filters off |
 | `path` | the path drawn in the details panel (`nodes` capped at 50) | no path |
+| `selectedEdge` | the link whose songs panel is open (stage 9) | no edge selected (the field is omitted) |
 
 The back end passes `context` to the model as a description of the user's view (e.g. "The user
 has Ben UFO selected and is showing only back-to-back links"). The LLM decides whether it is

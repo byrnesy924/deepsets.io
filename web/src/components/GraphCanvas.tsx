@@ -8,6 +8,7 @@ import {
 } from '../graph/buildGraph';
 import { pickCrossEdges, rankCrossEdges } from '../graph/crossEdges';
 import { makeDrawNodeHover } from '../graph/drawHover';
+import { edgesHoverable } from '../graph/edgeHit';
 import { type EdgeFilter, filteredNodes } from '../graph/filters';
 import {
   type Box,
@@ -38,6 +39,9 @@ type Props = {
   /** Community picked in the island list (null: none). */
   island: number | null;
   path: ArtistPath | null;
+  selectedEdge: string | null;
+  /** Null when edge songs are switched off: links can't be hovered or clicked. */
+  onSelectEdge: ((edge: string) => void) | null;
   /** First-visit intro: pulled back while `waiting`, swoops in when `playing`. */
   intro: IntroPhase;
 };
@@ -83,6 +87,8 @@ export function GraphCanvas({
   filter,
   island,
   path,
+  selectedEdge,
+  onSelectEdge,
   intro,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -91,7 +97,10 @@ export function GraphCanvas({
   const visibleNodes = useMemo(() => filteredNodes(graph, filter), [graph, filter]);
   // Everything the reducers and overlay need, read by Sigma's callbacks without re-creating it.
   const viewRef = useRef<View>({});
-  viewRef.current = { path, selectedId, island, filter, visibleNodes, palette };
+  viewRef.current = { path, selectedId, selectedEdge, island, filter, visibleNodes, palette };
+  const hoveredEdgeRef = useRef<string | null>(null);
+  const onSelectEdgeRef = useRef(onSelectEdge);
+  onSelectEdgeRef.current = onSelectEdge;
   const crossEdgesRef = useRef<CrossEdgeVisibility>('none');
   const islandsRef = useRef<Island[]>([]);
   const bundlesRef = useRef<Bundle[]>([]);
@@ -106,6 +115,7 @@ export function GraphCanvas({
   const applyView = (renderer: Renderer) => {
     const { nodeReducer, edgeReducer } = viewReducers(graph, {
       ...viewRef.current,
+      hoveredEdge: hoveredEdgeRef.current,
       crossEdges: crossEdgesRef.current,
     });
     renderer.setSetting('nodeReducer', nodeReducer);
@@ -186,6 +196,7 @@ export function GraphCanvas({
       labelRenderedSizeThreshold: 7, // level of detail: labels only once a node is big on screen
       labelDensity: 0.07,
       defaultEdgeType: 'line',
+      enableEdgeEvents: onSelectEdgeRef.current !== null,
       zIndex: true, // so the selection draws above dimmed nodes
       ...(initialPalette && { defaultDrawNodeHover: makeDrawNodeHover(initialPalette) }),
     });
@@ -193,6 +204,25 @@ export function GraphCanvas({
     renderer.on('clickStage', () => onSelectRef.current(null));
     renderer.on('enterNode', () => (container.style.cursor = 'pointer'));
     renderer.on('leaveNode', () => (container.style.cursor = ''));
+    const hoverable = () =>
+      edgesHoverable(renderer.getCamera().ratio, ZOOMED_OUT_RATIO, viewRef.current);
+    renderer.on('enterEdge', ({ edge }) => {
+      if (!hoverable()) return;
+      hoveredEdgeRef.current = edge;
+      container.style.cursor = 'pointer';
+      applyView(renderer);
+    });
+    renderer.on('leaveEdge', () => {
+      if (hoveredEdgeRef.current === null) return;
+      hoveredEdgeRef.current = null;
+      container.style.cursor = '';
+      applyView(renderer);
+    });
+    // Sigma sends clickEdge instead of clickStage, so an unclickable link counts as background.
+    renderer.on('clickEdge', ({ edge }) => {
+      if (hoverable()) onSelectEdgeRef.current?.(edge);
+      else onSelectRef.current(null);
+    });
     rendererRef.current = renderer;
     hasFocusedRef.current = false;
     // A deep-link focus runs in this same effect flush (jumps); once it has, animate.
@@ -209,12 +239,7 @@ export function GraphCanvas({
         renderer.getCamera().ratio > ZOOMED_OUT_RATIO
           ? 'none'
           : pickCrossEdges(ranked, nodesOnScreen(renderer, graph));
-      const { nodeReducer, edgeReducer } = viewReducers(graph, {
-        ...viewRef.current,
-        crossEdges: crossEdgesRef.current,
-      });
-      renderer.setSetting('nodeReducer', nodeReducer);
-      renderer.setSetting('edgeReducer', edgeReducer);
+      applyView(renderer);
     };
     updateCrossEdges();
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -240,7 +265,8 @@ export function GraphCanvas({
         const overview =
           renderer.getCamera().ratio > ZOOMED_OUT_RATIO &&
           (view.selectedId ?? null) === null &&
-          (view.path ?? null) === null;
+          (view.path ?? null) === null &&
+          (view.selectedEdge ?? null) === null;
         drawIslandOverlay(
           renderer,
           { bundles: bundleContext, labels: labelContext },
@@ -296,10 +322,11 @@ export function GraphCanvas({
 
   // Restyle whenever the view changes (graph data untouched).
   useEffect(() => {
+    hoveredEdgeRef.current = null;
     const renderer = rendererRef.current;
     if (renderer) applyView(renderer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- applyView reads refs only
-  }, [graph, selectedId, filter, visibleNodes, island, path]);
+  }, [graph, selectedId, selectedEdge, filter, visibleNodes, island, path]);
 
   // Camera: a new selection zooms to its neighbourhood...
   useEffect(() => {
@@ -323,6 +350,13 @@ export function GraphCanvas({
     if (target) flyTo(circleBox(target.x, target.y, target.radius), AREA_FILL, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- flyTo reads refs only
   }, [graph, island]);
+
+  // ...as does an open link, showing both its ends.
+  useEffect(() => {
+    if (selectedEdge === null || !graph.hasEdge(selectedEdge)) return;
+    flyTo(nodesBox(graph, graph.extremities(selectedEdge)), AREA_FILL, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- flyTo reads refs only
+  }, [graph, selectedEdge]);
 
   return (
     <>

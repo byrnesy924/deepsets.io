@@ -67,6 +67,7 @@ version of it), and only the `GraphSource` implementation changes.
 | 6 | Chat UI (mocked) | Chat panel to contract part 6: streaming state machine, Markdown answers with clickable `node:`/`island:`/`path:` links, "Show on map" chips (the map moves only on click), thumbs up / down, debug tool panel; recorded mock streams | Done 2026-11-25 (mocked; see 6 below) |
 | 7 | Back-end integration | `ApiGraphSource`; chat against the real endpoint (built by the project owner to contract part 6.6) | |
 | 8 | Hosting and CI | Cloudflare Worker + R2 (planned as S3 + CloudFront; switched 2026-12-02), CSP/security headers, cache policy, CI gates (typecheck, lint, test, build, bundle budget, axe) | Done 2026-12-04: live at https://map.deepsets.io, deployed by CI on merge to `main` (see 8 below) |
+| 9 | Edge songs | Click an edge to see the plays behind it (date, DJ, artist – track); hover highlight on edges; per-step song lists in the path section | Built on a mock 2026-12-08; off in production until the plays API exists (see 9 below) |
 
 Stages 2–4 depend only on the contract, so they can go ahead while the back end is still
 changing. Stage 5 changes the contract (v2), so agree it with the data-engineering work first.
@@ -438,6 +439,86 @@ Built to contract part 6 against recorded streams; the real endpoint arrives in 
 - **Known limit:** fitting a path never zooms out past the whole-map view (ratio 1), so with both
   panels open a path spanning the whole map (only in the tiny test fixture) isn't fully framed.
 
+## Stage 9 in detail: edge songs (built on a mock)
+**Switch:** `VITE_PLAYS_URL` set → the real API; unset outside `--mode published` → sample rows,
+labelled "Sample data"; unset in production → the feature is off (no buttons, no edge hover,
+`?edge=` ignored). To launch, set `VITE_PLAYS_URL=/api/v1` for the published build and check the
+chat back end accepts `context.selectedEdge`.
+**Goal:** see *why* two artists are linked: the actual plays behind an edge. Click an edge and
+get the sets and songs; on a path, see the songs of every step.
+
+**Decisions (2026-12-06, user):**
+- **Delivery: a per-edge API call**, not a file. Plays are not in contract v1 (an edge only has
+  `weight`, the play count), and are fetched on demand. So this depends on the back end API
+  (stage 7); the front end builds against a mock first, as stage 6 did for chat.
+- **Edge targets:** edges can be hovered and clicked when zoomed in (camera ratio < 0.2, where
+  edges between islands also appear) **and** whenever they are drawn for a selection, path or
+  island, at any zoom. The overview has no edge hover.
+- **Rows:** `Date · DJ · Artist – Track`, newest first, grouped by set.
+- **Path songs:** per step, grouped by edge, collapsed, with a scroller when long.
+
+### 9.1 What an edge's plays mean
+There is no "DJ played artist's track" edge in the graph (graph_schema.md): the song list has to
+carry the track, its original artist and any remixer, whatever the edge type.
+
+| Edge | One play is… | Row shows |
+|---|---|---|
+| `played` DJ → remixer | the DJ played a remix/edit by the remixer, in one set | date, DJ, `Artist – Track (Remixer remix)` |
+| `remixed` remixer → artist | a remix by the remixer of the artist's track | same row; the DJ is whoever played it |
+| `collab` | a track credited to both artists | same row |
+| `b2b` | a track played in a set by both DJs | same row, DJs shown as `A & B` |
+
+(Exact `collab` and `b2b` semantics to be confirmed against `build_play_edges` before the
+endpoint is agreed.) A *set* has no id in the data: it is identified by DJ plus date. The
+`weight` shown on an edge equals the number of plays, so the list length can be checked
+against it (`total` in the response).
+
+### 9.2 Behaviour
+| Action | Result |
+|---|---|
+| Hover an edge (in the allowed states above) | Edge brightens and thickens, pointer cursor, like node hover. Hover is a colour/width change only, so reduced motion needs no special case. |
+| Click an edge | Selects the edge: it stays highlighted, both ends stay coloured, the rest dims (as for a node selection). The panel shows **Songs on this link**. Clicking empty canvas or Escape clears it. |
+| Keyboard | Edges are reached from the panel, not the canvas: every neighbour row in the details panel gets a "Songs (N)" button, and every path step has one. This is the accessible route; canvas edge hit-testing is a mouse/touch extra. |
+| Panel content | Heading `A → B` with the relation ("Ben UFO played Skrillex remixes"), play count, then sets newest first: `2019-03-02 · Ben UFO · 3 tracks`, each with `Artist – Track (Remixer remix)` lines. DJ and artist names are buttons that select that node. |
+| Long lists | Fixed-height scroll region (focusable, labelled), first 50 plays, then "Load more" (cursor paging). Count is announced via the live region. |
+| Path section | Under each step: a collapsed "N songs" disclosure with `Artist – Track` entries in a scroll region (max height about 12 lines). A song is a button that opens that edge's full detail. A "songs" request covers the whole path in one call. |
+| Loading and errors | Skeleton rows while loading; error with Retry (same kinds as `GraphLoadError`); `404` for an edge not in this graph version says "This link changed in a newer map". |
+| URL | `?edge=<type>:<source>-><target>` stays in sync with `replaceState`, next to `?node=`; an unknown edge is dropped. |
+| Chat | `context.selectedEdge` (contract part 6.1) is sent with each message; chat answers may cite plays in text, with no new link schemes. |
+
+### 9.3 Code
+| File | Contents |
+|---|---|
+| `web/src/datasource/playsContract.ts` | valibot schemas for the plays responses (part 5). |
+| `web/src/datasource/playsSource.ts`, `mockPlays.ts` | `PlaysSource` seam: the API source, and the mock (its own 0.6 KB chunk). |
+| `web/src/graph/plays.ts`, `edgeHit.ts` | Pure: row text, grouping by set, link wording; when links are hoverable. |
+| `web/src/graph/highlight.ts` | Hovered and open links. Precedence: open link > path > selection > island > filter. |
+| `web/src/components/GraphCanvas.tsx` | Sigma edge events, hover and click, camera to an open link. |
+| `web/src/components/EdgeSongsPanel.tsx`, `PathSongs.tsx` | The songs panel (replaces the details panel while open) and the per-step lists. |
+| `web/src/hooks/usePlays.ts` | Cursor paging for one link; one batch request per path; abort on change. No client cache (the API sends `ETag`). |
+
+### 9.4 Back end ask
+Specified in contract part 5 ("Edge plays") and part 6.1 (`context.selectedEdge`), kept
+identical in `docs/backend_deisgn.md`. Served through the site's Worker like the rest of
+`/api/*` (same origin, no CORS).
+
+### 9.5 Tests and definition of done
+- Unit: edge hit rules, reducer precedence, plays schema (sample file validates), paging and
+  abort in the hook, row formatting (remixer in brackets, `A & B` DJs).
+- E2E (mock source): hover is gated by zoom and selection; click shows the panel; keyboard route
+  through the neighbour "Songs" button; path section scrolls and its songs open the edge; error
+  and Retry; axe on the panel and on a long list.
+- Done when: typecheck, lint, tests, e2e, build and budget pass; the mock-based UI is checked by
+  eye on real data once the API exists.
+
+### 9.6 Open questions
+- Does the back end's `collab`/`b2b` play carry a track, and how are featured artists shown
+  (README Known Issue 16)?
+- Should rows link out to the source tracklist page (needs the URL kept by the scraper)?
+- The remixer is appended to a row only when the title doesn't already name them.
+- Not yet checked by eye: the hover highlight and thin-edge targeting on real data.
+- Is hit-testing thin edges good enough on touch? If not, the panel route is the only one on phones.
+
 ## Stage 8 in detail: hosting and CI
 **Decisions:** Terraform for infrastructure; London (`eu-west-2`) for AWS. Hosting moved from
 CloudFront to **Cloudflare** on 2026-12-02 (AWS would not verify the account for CloudFront;
@@ -567,8 +648,23 @@ The front end never computes edges, communities or positions. If a feature needs
 | `GET /communities/{key}` | one island's nodes and internal edges | zooming into an island |
 | `GET /nodes/{id}/neighbourhood?depth=1` | ego graph | selection, chat focus |
 | `GET /graph?from=YYYY-MM-DD&to=YYYY-MM-DD` | edges re-weighted over the date range; positions from the base map | time filter (README TODO 10) |
+| `GET /edges/plays?type=&source=&target=` | plays (date, DJ, artist, track) behind one edge, paged | edge click, stage 9 |
+| `POST /edges/plays:batch` | plays for up to 50 edges | path songs, stage 9 |
 | `POST /chat` | streamed answer (SSE), see part 6 | GraphRAG chat |
 | `POST /chat/feedback` | `204`, see part 6.5 | thumbs up / down |
+
+**Edge plays (proposed, stage 9):** the plays behind one edge, so the front end can show why two
+artists are linked.
+- `GET` takes `type`, `source`, `target` (the edge's identity in the graph), optional `limit`
+  (default 50) and `cursor`. `POST …:batch` takes `{ edges: [{type, source, target}], limit }`
+  (≤ 50 edges, per-edge `limit` default 20) and returns `{ results: [...] }`, one per edge in
+  request order.
+- Response per edge: `{ graphVersion, edge: {type, source, target}, total, plays: [...], nextCursor? }`.
+  `total` equals the edge's `weight` in that graph version.
+- Play: `{ date, dj: string[], artist, track, remixer?, position?, setKey? }`, newest first. `dj`
+  has several names for a joint set. A set has no id in the data, so it is DJ + date (`setKey` is
+  optional, for grouping).
+- Immutable per `graphVersion`, with an `ETag`. An edge not in that version returns `404`.
 
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.
@@ -606,7 +702,8 @@ The front end owns rendering and never interprets the user's text: all reading c
     "selectedNode": "Ben UFO",
     "island": 39,
     "filter": { "types": ["b2b"], "minWeight": 1 },
-    "path": { "from": "Ben UFO", "to": "Skrillex", "nodes": ["Ben UFO", "…", "Skrillex"] }
+    "path": { "from": "Ben UFO", "to": "Skrillex", "nodes": ["Ben UFO", "…", "Skrillex"] },
+    "selectedEdge": { "type": "played", "source": "Ben UFO", "target": "Joy Orbison" }  // added with stage 9
   }
 }
 ```
@@ -620,6 +717,7 @@ presses Send, never derived from the user's text.
 | `island` | the island picked in the Islands list | none picked |
 | `filter` | link types shown and "linked at least N times" | filters off |
 | `path` | the path drawn in the details panel (`nodes` capped at 50) | no path |
+| `selectedEdge` | the link whose songs panel is open (stage 9) | no edge selected (the field is omitted) |
 
 The back end passes `context` to the model as a description of the user's view (e.g. "The user
 has Ben UFO selected and is showing only back-to-back links"). The LLM decides whether it is
@@ -750,4 +848,6 @@ Suggested tools for the model (the back end's choice): `search_nodes`, `get_neig
 | 2026-11-23 | Chat API agreed (contract part 6): streamed POST (SSE), stateless (client sends history), context is a snapshot of the UI state (the LLM does all text interpretation), Markdown links with `node:`/`island:`/`path:` schemes, map moves only on click, tool events for debugging, thumbs up / down. Back end built by the project owner. |
 | 2026-11-25 | Stage 6: chat UI on recorded mock streams. Own Markdown-subset parser instead of react-markdown (~40 KB gzip, and everything beyond the subset would need sanitising). Chat shares a right rail with the details panel so camera centring covers both. Answer links use `aria-label` (visible text first): a hidden `sr-only` span made Chrome insert a stray space in the name. Graph chunk 58 KB gzip. |
 | 2026-11-26 | Stage 8: Terraform in `eu-west-2`, CloudFront default domain for now, OIDC deploys from GitHub Actions on `main`. CSP `script-src 'self'; style-src 'self'` holds for the production build (tested). Budgets enforced in CI. `npm run e2e` now builds first (the production project serves `dist`). |
+| 2026-12-06 | Stage 9 (edge songs) planned. Plays are fetched per edge from the API, not shipped in the graph contract (user decision), so it waits for stage 7 and is built on a mock first. Edges hoverable/clickable when zoomed in (ratio < 0.2) or when drawn for a selection/path/island. Rows `Date · DJ · Artist – Track` grouped by set; path section is per step, collapsed, scrollable. Keyboard route is via the details panel, not the canvas. Contract additions: part 5 edge plays endpoints, part 6.1 `context.selectedEdge`. |
+| 2026-12-08 | Stage 9 built on a mock source; switched off in the `published` build until `VITE_PLAYS_URL` is set, so no sample songs reach visitors. An open link draws above a path (changed from the plan). |
 | 2026-11-23 | Graph versioning proposed: precomputed offline, never per visit; one `graphVersion` (`<generatedAt>-<sha8>`) shared by file name, `latest.json`, layout state, chat and UI; S3 + CloudFront storage (details in `docs/backend_deisgn.md`, Architecture). Front end to follow `latest.json` in production. |

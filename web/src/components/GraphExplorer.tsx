@@ -3,28 +3,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatContext } from '../chat/transport';
 import { useChat } from '../chat/useChat';
-import { CHAT_URL } from '../config';
+import { CHAT_URL, PLAYS_MOCKED, PLAYS_URL } from '../config';
 import type { GraphPayload } from '../datasource/contract';
-import { buildGraph } from '../graph/buildGraph';
+import { type PlaysSource, createApiPlaysSource } from '../datasource/playsSource';
+import { buildGraph, edgeKey } from '../graph/buildGraph';
 import { type EdgeFilter, NO_FILTER, filteredNodes, isFilterActive } from '../graph/filters';
 import type { IntroPhase } from '../graph/intro';
 import { computeIslands } from '../graph/islands';
 import { pathSteps, pathThrough, shortestPath } from '../graph/paths';
+import { edgeRef } from '../graph/plays';
 import { createSearchIndex } from '../graph/search';
 import { PALETTES, type ThemeName, communityColour } from '../graph/style';
-import { readNodeParam, withNodeParam } from '../state/url';
+import { readEdgeParam, readNodeParam, withViewParams } from '../state/url';
 import type { MapActions } from './chat/ChatMarkdown';
 import { ChatPanel } from './chat/ChatPanel';
 import { DetailsPanel } from './DetailsPanel';
+import { EdgeSongsPanel } from './EdgeSongsPanel';
 import { ExploreTools } from './ExploreTools';
 import { FilterPanel } from './FilterPanel';
 import { GraphCanvas } from './GraphCanvas';
 import { IslandList, islandName } from './IslandList';
 import { Legend } from './Legend';
 import { PathFinder } from './PathFinder';
+import { PathSongs } from './PathSongs';
 import { SearchBox } from './SearchBox';
 
 type Props = { payload: GraphPayload; theme: ThemeName; intro: IntroPhase };
+
+const PLAYS_ON = PLAYS_URL !== null || PLAYS_MOCKED;
 
 // Debug mode shows the chat's tool calls (contract 6, `?debug=1`).
 const DEBUG = new URLSearchParams(window.location.search).get('debug') === '1';
@@ -45,6 +51,31 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
     const fromUrl = readNodeParam(window.location.search);
     return fromUrl !== null && graph.hasNode(fromUrl) ? fromUrl : null;
   });
+  const [selectedEdge, setSelectedEdge] = useState<string | null>(() => {
+    const fromUrl = readEdgeParam(window.location.search);
+    return PLAYS_ON && fromUrl !== null && graph.hasEdge(fromUrl) ? fromUrl : null;
+  });
+  // Null while the mock chunk loads, and always when edge songs are off (config.ts).
+  const [plays, setPlays] = useState<PlaysSource | null>(() =>
+    PLAYS_URL === null ? null : createApiPlaysSource(PLAYS_URL),
+  );
+  useEffect(() => {
+    if (!PLAYS_MOCKED) return;
+    let live = true;
+    void import('../datasource/mockPlays').then(({ createMockPlaysSource }) => {
+      if (!live) return;
+      setPlays(
+        createMockPlaysSource({
+          graphVersion: payload.graphVersion,
+          weightOf: (edge) => graph.getEdgeAttribute(edgeKey(edge), 'weight'),
+          failFirst: new URLSearchParams(window.location.search).get('plays') === 'fail',
+        }),
+      );
+    });
+    return () => {
+      live = false;
+    };
+  }, [graph, payload.graphVersion]);
   const [filter, setFilter] = useState<EdgeFilter>(NO_FILTER);
   const [island, setIsland] = useState<number | null>(null);
   const [pathTarget, setPathTarget] = useState<string | null>(null);
@@ -70,15 +101,16 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
 
   // Keep the URL in sync. replaceState: shareable links without flooding Back history.
   useEffect(() => {
-    const next = withNodeParam(window.location.href, selectedId);
+    const next = withViewParams(window.location.href, selectedId, selectedEdge);
     if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
       window.history.replaceState(null, '', next);
     }
-  }, [selectedId]);
+  }, [selectedId, selectedEdge]);
 
   // A new selection starts without a path (a path always starts at the selected artist).
   const select = useCallback((id: string | null) => {
     setSelectedId(id);
+    setSelectedEdge(null);
     setPathTarget(null);
     setGivenPath(null);
   }, []);
@@ -101,15 +133,16 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   // Escape anywhere steps back: the selection first, then a picked island. (The search box
   // stops it when it has its own use.)
   useEffect(() => {
-    if (selectedId === null && island === null) return;
+    if (selectedId === null && island === null && selectedEdge === null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (selectedId !== null) close();
+      if (selectedEdge !== null) setSelectedEdge(null);
+      else if (selectedId !== null) close();
       else setIsland(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedId, island, close]);
+  }, [selectedId, selectedEdge, island, close]);
 
   const colourOf = useCallback(
     (id: string) => communityColour(graph.getNodeAttribute(id, 'community'), palette),
@@ -148,8 +181,19 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
         path !== null && selectedId !== null && pathTarget !== null
           ? { from: selectedId, to: pathTarget, nodes: path.nodes.slice(0, 50) }
           : null,
+      ...(selectedEdge !== null && { selectedEdge: edgeRef(graph, selectedEdge) }),
     }),
-    [payload.graphVersion, selectedId, island, filtersOn, filter, path, pathTarget],
+    [
+      graph,
+      payload.graphVersion,
+      selectedId,
+      selectedEdge,
+      island,
+      filtersOn,
+      filter,
+      path,
+      pathTarget,
+    ],
   );
   const chat = useChat(getContext);
   const answering = chat.state.turns.some(
@@ -166,7 +210,10 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   }, []);
 
   let announcement = '';
-  if (selectedId !== null && pathTarget !== null) {
+  if (selectedEdge !== null) {
+    const [a, b] = graph.extremities(selectedEdge) as [string, string];
+    announcement = `Showing the songs linking ${labelOf(a)} and ${labelOf(b)}.`;
+  } else if (selectedId !== null && pathTarget !== null) {
     announcement =
       steps === null
         ? `${labelOf(selectedId)} and ${labelOf(pathTarget)} are not connected.`
@@ -221,17 +268,31 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
         filter={filter}
         island={island}
         path={path}
+        selectedEdge={selectedEdge}
+        onSelectEdge={PLAYS_ON ? setSelectedEdge : null}
         intro={intro}
       />
       <Legend graph={graph} palette={palette} />
       {/* Right rail: details and chat side by side. The graph centres selections in the space
           the whole rail leaves free. On phones it is a bottom sheet showing one panel. */}
-      {(selectedId !== null || chatOpen) && (
+      {(selectedId !== null || selectedEdge !== null || chatOpen) && (
         <div
           ref={panelRef}
           className="absolute top-3 right-3 bottom-3 flex gap-3 max-sm:top-auto max-sm:left-3 max-sm:h-[55dvh]"
         >
-          {selectedId !== null && (
+          {selectedEdge !== null && plays !== null && (
+            <EdgeSongsPanel
+              key={selectedEdge}
+              source={plays}
+              edge={edgeRef(graph, selectedEdge)}
+              label={labelOf}
+              hasNode={(id) => graph.hasNode(id)}
+              className={chatOpen ? 'max-sm:hidden' : 'max-sm:w-auto max-sm:flex-1'}
+              onSelect={select}
+              onClose={() => setSelectedEdge(null)}
+            />
+          )}
+          {selectedEdge === null && selectedId !== null && (
             <DetailsPanel
               key={selectedId}
               graph={graph}
@@ -241,6 +302,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
               communityCount={payload.stats.communities}
               onSelect={select}
               onClose={close}
+              onOpenEdge={PLAYS_ON ? setSelectedEdge : null}
             >
               <PathFinder
                 index={index}
@@ -252,7 +314,17 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
                 filtersOn={filtersOn}
                 onTarget={choosePathTarget}
                 onSelect={select}
-              />
+              >
+                {plays !== null && steps !== null && (
+                  <PathSongs
+                    key={steps.flatMap((s) => s.edges).join('|')}
+                    graph={graph}
+                    source={plays}
+                    steps={steps}
+                    onOpenEdge={setSelectedEdge}
+                  />
+                )}
+              </PathFinder>
             </DetailsPanel>
           )}
           {chatOpen && (
