@@ -46,7 +46,7 @@ test('keyboard only: search, select, follow a neighbour, close', async ({ page }
 
   // Neighbour lists are grouped by relation; follow one with the keyboard.
   const remixed = page.getByRole('region', { name: /^Remixed \(/ });
-  await remixed.getByRole('button', { name: 'Skream' }).focus();
+  await remixed.getByRole('button', { name: 'Skream', exact: true }).focus();
   await page.keyboard.press('Enter');
   await expect(panelHeading(page)).toHaveText('Skream');
 
@@ -211,7 +211,7 @@ test('path between two artists, then follow a step', async ({ page }) => {
 
   const pathRegion = page.getByRole('region', { name: 'Path' });
   await expect(pathRegion.getByRole('heading')).toHaveText('Path to Björk (3 links)');
-  await expect(pathRegion.getByRole('listitem')).toHaveText([
+  await expect(pathRegion.locator('ol').getByRole('listitem')).toHaveText([
     'Ben UFO',
     'played Joy Orbison',
     'remixed Skream',
@@ -220,7 +220,7 @@ test('path between two artists, then follow a step', async ({ page }) => {
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 
   // Following a step selects that artist and starts without a path.
-  await pathRegion.getByRole('button', { name: 'Skream' }).click();
+  await pathRegion.getByRole('button', { name: 'Skream', exact: true }).click();
   await expect(panelHeading(page)).toHaveText('Skream');
   await expect(page.getByRole('region', { name: 'Path' })).toHaveCount(0);
 });

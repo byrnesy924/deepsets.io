@@ -38,12 +38,37 @@ function apiError(status: number, code: string, message: string, extra: HeadersI
   });
 }
 
+/** GET /api/v1/healthz → the Lambda's /healthz: is the chat back end up? (no model, no quota) */
+export const HEALTH_PATH = '/api/v1/healthz';
+
+async function health(config: ChatConfig, upstreamFetch: Fetch): Promise<Response> {
+  const headers = { ...productionHeaders, 'Cache-Control': 'no-store' };
+  try {
+    const upstream = await upstreamFetch(
+      new Request(new URL('/healthz', config.origin), {
+        headers: { 'X-Origin-Secret': config.secret },
+      }),
+    );
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: { ...headers, 'Content-Type': 'application/json' },
+    });
+  } catch (error) {
+    console.error('chat proxy: health check failed:', String(error));
+    return apiError(502, 'upstream', "The chat service didn't answer.");
+  }
+}
+
 export async function proxyChat(
   request: Request,
   config: ChatConfig,
   upstreamFetch: Fetch,
 ): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === HEALTH_PATH && request.method === 'GET') {
+    if (!config.origin) return apiError(502, 'upstream', 'Chat is not configured.');
+    return health(config, upstreamFetch);
+  }
   if (!API_PATHS.has(url.pathname)) return apiError(404, 'bad_request', 'Not found.');
   if (request.method !== 'POST') {
     return apiError(405, 'bad_request', 'Method not allowed.', { Allow: 'POST' });
@@ -72,7 +97,16 @@ export async function proxyChat(
     upstream = await upstreamFetch(
       new Request(new URL(url.pathname, config.origin), { method: 'POST', headers, body }),
     );
-  } catch {
+  } catch (error) {
+    // Visible in `npx wrangler tail` and the dashboard's Worker logs. Names the target host so a
+    // bad CHAT_ORIGIN is obvious; never the secret.
+    let target = '(unparseable CHAT_ORIGIN)';
+    try {
+      target = new URL(config.origin).host;
+    } catch {
+      // keep the placeholder
+    }
+    console.error(`chat proxy: request to ${target} failed:`, String(error));
     return apiError(502, 'upstream', "The chat service didn't answer.");
   }
 

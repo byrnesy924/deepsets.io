@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type { PathStep } from '../graph/paths';
 import type { SearchIndex } from '../graph/search';
 import { SearchBox } from './SearchBox';
@@ -14,6 +15,8 @@ type Props = {
   filtersOn: boolean;
   onTarget: (id: string | null) => void;
   onSelect: (id: string) => void;
+  /** Shown under the steps (the path's songs). */
+  children?: ReactNode;
 };
 
 /** "How is this artist connected to that one?": pick a second artist, see the chain of links. */
@@ -27,6 +30,7 @@ export function PathFinder({
   filtersOn,
   onTarget,
   onSelect,
+  children,
 }: Props) {
   if (target === null) {
     return (
@@ -83,6 +87,7 @@ export function PathFinder({
           ))}
         </ol>
       )}
+      {children}
     </section>
   );
 }

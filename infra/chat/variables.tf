@@ -13,6 +13,12 @@ variable "rate_per_day" {
   description = "Questions per visitor per UTC day."
 }
 
+variable "feedback_per_minute" {
+  type        = number
+  default     = 10
+  description = "Thumbs up/down per visitor per minute (its own counter, not the questions')."
+}
+
 variable "daily_cap_usd" {
   type        = number
   default     = 1.00
@@ -32,8 +38,10 @@ variable "price_output_per_mtok" {
 }
 
 variable "max_concurrency" {
-  type        = number
-  default     = 5
+  type = number
+  # -1 = no reservation (the account-wide limit of 10 caps it meanwhile). Set to 5 once the
+  # Lambda concurrency quota increase is approved (backend build plan 4.7), then merge: CI applies.
+  default     = -1
   description = "Chats running at once (reserved concurrency). More are throttled before any code runs; also bounds how far the daily cap can be overshot."
 }
 

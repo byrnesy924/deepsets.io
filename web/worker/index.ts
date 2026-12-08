@@ -87,6 +87,18 @@ function plain(status: number, body: string, extra: Record<string, string> = {})
   });
 }
 
+/**
+ * A secret as set, minus a leading byte-order mark and surrounding whitespace. Neither ever
+ * belongs in a secret, but both sneak in through shell pipes (Windows PowerShell 5.1 prefixes
+ * piped text with a UTF-8 BOM: docs/pipeline_map.md, section E).
+ */
+export const BOM = String.fromCharCode(0xfeff); // by code: a literal BOM in source is invisible
+
+export function clean(value: string | undefined): string {
+  const text = value ?? '';
+  return (text.startsWith(BOM) ? text.slice(1) : text).trim();
+}
+
 /** `caches.default` is the data centre's shared cache; it exists only on Cloudflare. */
 function edgeCache(): EdgeCache {
   return (globalThis as unknown as { caches: { default: EdgeCache } }).caches.default;
@@ -99,7 +111,7 @@ export default {
       return serveGraph(request, env.GRAPH, edgeCache(), (p) => ctx.waitUntil(p));
     }
     if (pathname.startsWith('/api/')) {
-      const config = { origin: env.CHAT_ORIGIN ?? '', secret: env.CHAT_ORIGIN_SECRET ?? '' };
+      const config = { origin: clean(env.CHAT_ORIGIN), secret: clean(env.CHAT_ORIGIN_SECRET) };
       return proxyChat(request, config, (upstream) => fetch(upstream));
     }
     return env.ASSETS.fetch(request); // safety net; run_worker_first keeps assets off this path

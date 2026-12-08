@@ -24,15 +24,17 @@ import logging
 import os
 import secrets
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.chat.core import ChatCore
 from src.chat.events import Usage
+from src.chat.feedback import DynamoFeedback, parse_feedback
 from src.chat.graph import DEFAULT_BASE_URL, GraphLoader
 from src.chat.harness import PING_SECONDS, run_turn
 from src.chat.limits import DynamoLimits, LimitSettings, client_key
 from src.chat.request import RequestError, parse_turn
+from src.chat.telemetry import TurnSummary, print_turn
 
 log = logging.getLogger(__name__)
 
@@ -55,9 +57,11 @@ def create_app(
     *,
     origin_secret: str,
     limits: DynamoLimits | None = None,
+    feedback: DynamoFeedback | None = None,
     ping_seconds: float = PING_SECONDS,
 ) -> FastAPI:
-    """``limits=None`` turns rate limits and the spend cap off (local development only)."""
+    """``limits=None`` / ``feedback=None``: no rate limits or spend cap, feedback only logged
+    (local development only)."""
     if not origin_secret:
         raise ValueError("origin_secret must be set: without it anyone could call the API")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -68,32 +72,64 @@ def create_app(
         except Exception:  # the answer was delivered; a missed record only under-counts
             log.exception("couldn't record chat spend")
 
+    prices = limits.settings if limits is not None else LimitSettings()
+
+    def log_turn(summary: TurnSummary) -> None:
+        """One EMF line per turn (5.1), priced like the spend cap prices it."""
+        cost = prices.cost_usd_micros(summary.usage) if summary.usage else 0
+        print_turn(summary, cost)
+
+    async def read_json(request: Request) -> object:
+        """The checks every endpoint shares: the Worker's secret, size, JSON. Raises."""
+        sent = request.headers.get(SECRET_HEADER, "")
+        if not secrets.compare_digest(sent.encode(), origin_secret.encode()):
+            raise RequestError("bad_request", 403, "Forbidden.")
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            raise RequestError("too_long", 413, "That message is too long.")
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            raise RequestError("bad_request", 400, "The body is not valid JSON.") from None
+
+    def visitor(request: Request) -> str:
+        ip = request.headers.get(CLIENT_IP_HEADER) or (request.client and request.client.host)
+        return client_key(ip or "", origin_secret)
+
     @app.get("/healthz")
     async def healthz():
         """The Lambda Web Adapter waits for this before passing on the first request."""
         return {"ok": True}
 
-    @app.post("/api/v1/chat")
-    async def chat(request: Request):
-        sent = request.headers.get(SECRET_HEADER, "")
-        if not secrets.compare_digest(sent.encode(), origin_secret.encode()):
-            return _error(RequestError("bad_request", 403, "Forbidden."))
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
-            return _error(RequestError("too_long", 413, "That message is too long."))
+    @app.post("/api/v1/chat/feedback")
+    async def chat_feedback(request: Request):
+        """Contract 6.5: 204, idempotent per messageId (a re-send replaces the rating)."""
         try:
-            turn = parse_turn(json.loads(body))
-        except json.JSONDecodeError:
-            return _error(RequestError("bad_request", 400, "The body is not valid JSON."))
+            item = parse_feedback(await read_json(request))
+            client = visitor(request)
+            if limits is not None:
+                await asyncio.to_thread(limits.count_feedback, client)
         except RequestError as err:
             return _error(err)
-        if limits is not None:  # contract 6.6 #8: checked before the stream starts
-            ip = request.headers.get(CLIENT_IP_HEADER) or (request.client and request.client.host)
+        if feedback is None:
+            log.info("feedback (not stored, no table): %s %s", item.message_id, item.rating)
+        else:
             try:
+                await asyncio.to_thread(feedback.save, item, client)
+            except Exception:
+                log.exception("couldn't store feedback")
+                return _error(RequestError("internal", 500, "Something went wrong."))
+        return Response(status_code=204)
+
+    @app.post("/api/v1/chat")
+    async def chat(request: Request):
+        try:
+            turn = parse_turn(await read_json(request))
+            if limits is not None:  # contract 6.6 #8: checked before the stream starts
                 await asyncio.to_thread(limits.check_budget)
-                await asyncio.to_thread(limits.count_question, client_key(ip or "", origin_secret))
-            except RequestError as err:
-                return _error(err)
+                await asyncio.to_thread(limits.count_question, visitor(request))
+        except RequestError as err:
+            return _error(err)
         try:
             graph = await asyncio.to_thread(graphs.get)
         except Exception:
@@ -106,6 +142,7 @@ def create_app(
                 graph,
                 ping_seconds=ping_seconds,
                 on_usage=record_usage if limits is not None else None,
+                on_turn=log_turn,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -129,7 +166,8 @@ def origin_secret_from_env() -> str:
         import boto3  # only on Lambda (the runtime provides it)
 
         response = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)
-        return response["Parameter"]["Value"]
+        # Same defence as the Worker's clean(): a BOM or whitespace never belongs in a secret.
+        return response["Parameter"]["Value"].lstrip(chr(0xFEFF)).strip()
     return ""
 
 
@@ -146,4 +184,5 @@ def create_default_app() -> FastAPI:
         GraphLoader(os.environ.get("CHAT_GRAPH_BASE_URL", DEFAULT_BASE_URL)),
         origin_secret=origin_secret_from_env(),
         limits=DynamoLimits(table, LimitSettings.from_env()) if table else None,
+        feedback=DynamoFeedback(table) if table else None,
     )

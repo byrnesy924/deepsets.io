@@ -4,7 +4,13 @@ import { type EdgeFilter, NO_FILTER, edgePasses } from './filters';
 /** A path between two artists: the artists in order, and every link used between them. */
 export type ArtistPath = { nodes: string[]; edges: ReadonlySet<string> };
 
-export type PathStep = { from: string; to: string; relation: string };
+export type PathStep = {
+  from: string;
+  to: string;
+  relation: string;
+  /** Every passing link between the two, strongest first. */
+  edges: string[];
+};
 
 /**
  * Fewest-hops path between two artists, following any link that passes `filter` in either
@@ -89,12 +95,13 @@ export function pathSteps(
   for (let i = 1; i < path.nodes.length; i++) {
     const from = path.nodes[i - 1] as string;
     const to = path.nodes[i] as string;
-    const strongest = linksBetween(graph, from, to, filter).sort(
+    const edges = linksBetween(graph, from, to, filter).sort(
       (x, y) => graph.getEdgeAttribute(y, 'weight') - graph.getEdgeAttribute(x, 'weight'),
-    )[0];
+    );
+    const strongest = edges[0];
     const kind = strongest === undefined ? null : graph.getEdgeAttribute(strongest, 'kind');
     const forwards = strongest !== undefined && graph.source(strongest) === from;
-    steps.push({ from, to, relation: describe(kind, forwards) });
+    steps.push({ from, to, relation: describe(kind, forwards), edges });
   }
   return steps;
 }

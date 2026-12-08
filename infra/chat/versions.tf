@@ -3,6 +3,9 @@
 #
 #   terraform -chdir=infra/chat init "-backend-config=backend.hcl"
 #   terraform -chdir=infra/chat plan "-out=chat.tfplan"
+#
+# Normally deployed by CI on merge to main (.github/workflows/chat.yml, role
+# deepsets-chat-deployer); a local apply is for the first boundary attach and emergencies.
 
 terraform {
   required_version = ">= 1.10"

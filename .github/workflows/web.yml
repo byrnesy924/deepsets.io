@@ -10,9 +10,9 @@ name: web
 on:
   push:
     branches: [main]
-    paths: ['web/**', '.github/workflows/web.yml']
-  pull_request:
-    paths: ['web/**', '.github/workflows/web.yml']
+    paths: ['web/**', 'docs/contract/**', '.github/workflows/web.yml']
+  pull_request: # docs/contract: the back end's contract fixtures are tested by the web suite
+    paths: ['web/**', 'docs/contract/**', '.github/workflows/web.yml']
   workflow_dispatch:
 
 permissions:

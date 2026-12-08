@@ -4,8 +4,10 @@ Table `deepsets-chat` (infra/chat), one key `pk`, items told apart by prefix:
 
     rate#<client>#m#<YYYYMMDDHHMM>   count       questions this minute     expires after 1 hour
     rate#<client>#d#<YYYYMMDD>       count       questions today           expires after 2 days
+    rate#<client>#f#<YYYYMMDDHHMM>   count       feedback this minute      expires after 1 hour
     spend#<YYYYMMDD>                 usd_micros  model spend today (UTC)   expires after 90 days
-    feedback#<messageId>             (step 4.11)
+    feedback#<messageId>             rating...   one per answer, replaced  expires after 1 year
+                                                 on re-send (src/chat/feedback.py)
 
 Every counter changes with ONE atomic UpdateItem (`ADD` + a condition), never read-then-write,
 so two Lambdas serving the same visitor at once can't both slip under the limit.
@@ -38,6 +40,7 @@ from src.chat.request import RequestError
 class LimitSettings:
     per_minute: int = 5
     per_day: int = 60
+    feedback_per_minute: int = 10
     daily_cap_usd: float = 1.00
     # Prices for turning token usage into dollars. Defaults: Claude Haiku 5.5 list prices; set
     # them to the real model's when the AI-engineering feature picks one (design doc TODO 11).
@@ -50,6 +53,7 @@ class LimitSettings:
         return cls(
             per_minute=int(env("CHAT_RATE_PER_MINUTE", default.per_minute)),
             per_day=int(env("CHAT_RATE_PER_DAY", default.per_day)),
+            feedback_per_minute=int(env("CHAT_FEEDBACK_PER_MINUTE", default.feedback_per_minute)),
             daily_cap_usd=float(env("CHAT_DAILY_CAP_USD", default.daily_cap_usd)),
             input_usd_per_mtok=float(env("CHAT_PRICE_INPUT_PER_MTOK", default.input_usd_per_mtok)),
             output_usd_per_mtok=float(
@@ -112,12 +116,25 @@ class DynamoLimits:
         now = self.clock()
         next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        windows = [
+        self._count([
             (f"rate#{client}#m#{now:%Y%m%d%H%M}", self.settings.per_minute, next_minute,
              next_minute + timedelta(hours=1)),
             (f"rate#{client}#d#{now:%Y%m%d}", self.settings.per_day, tomorrow,
              tomorrow + timedelta(days=1)),
-        ]  # fmt: skip
+        ], "questions")  # fmt: skip
+
+    def count_feedback(self, client: str) -> None:
+        """Count one feedback for this visitor (its own counter: rating answers never uses up
+        questions), or refuse at the limit. Keeps a script from flooding the table."""
+        now = self.clock()
+        next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        self._count([
+            (f"rate#{client}#f#{now:%Y%m%d%H%M}", self.settings.feedback_per_minute, next_minute,
+             next_minute + timedelta(hours=1)),
+        ], "ratings")  # fmt: skip
+
+    def _count(self, windows: list[tuple[str, int, datetime, datetime]], what: str) -> None:
+        now = self.clock()
         for key, limit, resets_at, expires_at in windows:
             try:
                 self.client.update_item(
@@ -135,7 +152,7 @@ class DynamoLimits:
                 )
             except self.client.exceptions.ConditionalCheckFailedException:
                 wait = max(1, math.ceil((resets_at - now).total_seconds()))
-                message = f"Too many questions; try again in {wait} s."
+                message = f"Too many {what}; try again in {wait} s."
                 raise RequestError("rate_limited", 429, message, retry_after=wait) from None
 
     # --- after the turn --------------------------------------------------------------------

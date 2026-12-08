@@ -1,0 +1,56 @@
+# Smoke check (backend build plan 5.4): is https://map.deepsets.io working end to end?
+# Every 6 hours it checks, through the real path (Cloudflare DNS + certificate + Worker + R2,
+# and the Worker's proxy to the chat Lambda):
+#   1. the site answers with its security headers (static assets, _headers);
+#   2. graph/v1/latest.json names a graph file that exists (Worker + R2);
+#   3. the chat back end is up: GET /api/v1/healthz -> Lambda /healthz (no model, no quota).
+# A failed scheduled run emails you (GitHub's default for scheduled workflows: Settings ->
+# Notifications -> Actions; it goes to whoever last changed the `schedule` below).
+#
+# Caveat: GitHub disables schedules in a public repo after 60 days without commits; it emails a
+# warning first, and Actions -> smoke -> "Enable workflow" turns it back on.
+#
+# Run by hand (Actions -> smoke -> Run workflow); `base_url` points it elsewhere, e.g. a wrong
+# address to see a failure email (step 5.5).
+name: smoke
+
+on:
+  schedule:
+    - cron: '23 */6 * * *' # 4 times a day, off the hour (scheduled runs are queued at :00)
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Site to check
+        default: https://map.deepsets.io
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE: ${{ inputs.base_url || 'https://map.deepsets.io' }}
+      # Retries absorb a cold Lambda or a blip; anything still failing after that is real.
+      CURL: curl --silent --show-error --fail --max-time 20 --retry 2 --retry-all-errors
+    steps:
+      - name: Site answers with its security headers
+        run: |
+          $CURL --head "$BASE/" | tee headers.txt
+          grep -qi '^content-security-policy:' headers.txt
+
+      - name: The live graph resolves
+        run: |
+          pointer=$($CURL "$BASE/graph/v1/latest.json")
+          echo "$pointer"
+          version=$(jq -er .graphVersion <<<"$pointer")
+          file=$(jq -er .url <<<"$pointer")
+          $CURL --head "$BASE/graph/v1/$file" | tee graph.txt
+          grep -qi '^content-type: application/json' graph.txt
+          echo "### Live graph: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Chat back end is up
+        run: |
+          $CURL "$BASE/api/v1/healthz" | tee health.json
+          jq -e '.ok == true' health.json

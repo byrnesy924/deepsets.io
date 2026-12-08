@@ -1,6 +1,6 @@
 # Artist names containing "&", "and", "x" or "B2B" that must NOT be split into separate artists.
 # One name per line, matched case-insensitively. Lines starting with "#" are ignored.
-# Names followed by "the" (e.g. "Kool & The Gang") are already protected by the split regex.
+# Bands named "X & The Y" are NOT protected automatically: "Jamie Jones & The Martinez Brothers" is a collab, so list real bands here.
 Above & Beyond
 Chase & Status
 Axwell & Ingrosso
@@ -13,3 +13,26 @@ Womack & Womack
 Simon & Garfunkel
 Earth, Wind & Fire
 Malcolm X
+Florence + The Machine
+OFF / GRID
+Echo & The Bunnymen
+Kool & The Gang
+Toots & The Maytals
+Gladys Knight & The Pips
+Prince & The Revolution
+Miss Kittin & The Hacker
+DJ Jazzy Jeff & The Fresh Prince
+Afrika Bambaataa & The Soulsonic Force
+Maceo & The Macks
+James White & The Blacks
+The KLF & The Justified Ancients Of Mu Mu
+The Moon & The Sun
+Sly5thAve & The Clubcasa Chamber Orchestra
+Kelan Philip Cohran & The Hypnotic Brass Ensemble
+Frederic Galliano & The African Divas
+Papertiger & The Catcammer Orchestra
+Dego & The 2000 Black Family
+Damian Lazarus & The Ancient Moons
+Rave Creator & The Mover
+Dj Yanny & The Paradog
+Darrien Kelly & The Unknown Mc

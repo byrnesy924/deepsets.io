@@ -25,4 +25,13 @@ provider "aws" {
   }
 }
 
+# Cost Explorer (cost.tf) has a single endpoint, in us-east-1, whatever region the rest uses.
+provider "aws" {
+  alias  = "us_east_1"
+  region = "us-east-1"
+  default_tags {
+    tags = { project = "boiler-room-analytics", stack = "account", managed-by = "terraform" }
+  }
+}
+
 data "aws_caller_identity" "current" {}

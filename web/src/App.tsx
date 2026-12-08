@@ -35,16 +35,19 @@ export default function App() {
   return (
     <div className="flex h-dvh flex-col">
       {intro === 'waiting' && <WelcomeDialog onExplore={explore} />}
-      <header className="flex items-center justify-between gap-4 border-b border-border px-4 py-2">
+      <header className="flex items-center justify-between gap-4 border-b border-border px-4 py-2 max-sm:gap-2 max-sm:px-3">
         <h1 className="text-sm font-medium tracking-wide">Deepsets.io</h1>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 max-sm:gap-2">
           {stats ? (
-            <p className="text-xs text-muted tabular-nums">
+            <p className="text-xs text-muted tabular-nums max-sm:sr-only">
               {stats.nodes.toLocaleString()} artists · {stats.edges.toLocaleString()} connections
             </p>
           ) : (
             state.status === 'loading' && (
-              <span aria-hidden className="h-3 w-44 rounded bg-border motion-safe:animate-pulse" />
+              <span
+                aria-hidden
+                className="h-3 w-44 rounded bg-border motion-safe:animate-pulse max-sm:hidden"
+              />
             )
           )}
           {/* AGPL section 13: people using the site over a network are offered the source. */}
@@ -61,7 +64,7 @@ export default function App() {
             href="https://buymeacoffee.com/ben_byrnes"
             target="_blank"
             rel="noopener noreferrer"
-            className="rounded-md border-2 border-[#ffdd00] bg-bmc px-2.5 py-0.5 text-xs font-medium text-black hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            className="rounded-md border-2 border-[#ffdd00] bg-bmc px-2.5 py-0.5 text-xs font-medium whitespace-nowrap text-black hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             <span aria-hidden>☕ </span>Buy me a coffee
           </a>

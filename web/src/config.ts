@@ -22,3 +22,12 @@ export const SOURCE_URL = 'https://github.com/byrnesy924/deepsets.io';
 export const CHAT_URL: string | null =
   import.meta.env.VITE_CHAT_URL ||
   (import.meta.env.MODE === 'published' ? `${import.meta.env.BASE_URL}api/v1` : null);
+
+/**
+ * Edge songs (stage 9). The plays API doesn't exist yet, so:
+ * - VITE_PLAYS_URL (ends in /api/v1): the real API;
+ * - otherwise, outside `--mode published`: made-up sample rows;
+ * - otherwise (production): the feature is off. Never show sample songs to visitors.
+ */
+export const PLAYS_URL: string | null = import.meta.env.VITE_PLAYS_URL || null;
+export const PLAYS_MOCKED = PLAYS_URL === null && import.meta.env.MODE !== 'published';
