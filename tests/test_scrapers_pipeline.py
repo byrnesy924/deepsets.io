@@ -7,6 +7,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from src.scrapers import cli
@@ -193,6 +194,32 @@ def test_clean_job_reader(store, tmp_path):
     )
     assert first["platform"] == "BoilerRoom" and first["set_id"] == SET_ID
     assert len(manifests) == 1 and manifests[0].name == MANIFEST and manifests[0].is_file()
+
+
+def test_clean_job_reader_reads_s3_bronze(store, tmp_path):
+    """The same bronze in S3 (what the AWS scraper writes) loads exactly like local bronze."""
+    import boto3
+    from moto import mock_aws
+
+    from src.storage import S3Storage
+
+    _scrape_one(store, Clock(datetime(2026, 12, 6, tzinfo=UTC)))
+    local, _ = load_bronze_set_lists(tmp_path)
+    with mock_aws():
+        client = boto3.client("s3", region_name="eu-west-2")
+        client.create_bucket(
+            Bucket="bronze", CreateBucketConfiguration={"LocationConstraint": "eu-west-2"}
+        )
+        s3 = S3Storage("bronze", client=client)
+        for key in store.storage.list("bronze/"):
+            s3.put(key, store.storage.get(key), content_type="application/octet-stream")
+        df, manifests = load_bronze_set_lists(tmp_path / "unused", storage=s3)
+    pd.testing.assert_frame_equal(df, local)
+    assert manifests == [f"s3://bronze/{k}" for k in s3_manifest_keys(store)]
+
+
+def s3_manifest_keys(store):
+    return [k for k in store.storage.list("bronze/") if k.endswith(MANIFEST)]
 
 
 class LimitedClient(FakeClient):

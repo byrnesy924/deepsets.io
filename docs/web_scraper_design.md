@@ -504,9 +504,9 @@ unchanged re-fetches per run (the recheck plan already uses `tracklist_hash` his
 | 2 | Pure parser | `models.py`, `parse` and `parse_index` for 1001tracklists, fixture tests | done 2026-12-06 |
 | 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run; legacy script not yet deleted) |
 | 3b | Track string processor (step 2) | `track_parser.py` with golden tests; output in `data/processed/` | done 2026-12-06 |
-| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | code + Terraform drafted 2026-12-08; not applied; schedule off until decision 5 |
+| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first AWS run (BoilerRoom, 5 pages) committed; schedule off until decision 5 |
 | 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist not ported |
-| 6 | Cross-site deduplication in silver | One set scraped from two sites counts once | |
+| 6 | Match sets across sites, supplement 1001tracklists | A set on two sites counts once; ryser.id / Brizm fill gaps in the 1001tracklists record | |
 
 ### Stage 1: make the current scraper safe
 Small edits to `src/data_crawlers/scrape_live_1001tracklist_data.py`; no restructuring.
@@ -631,7 +631,36 @@ current view and writes `data/processed/tracks_parsed.parquet` (one row per trac
   `max_fetches` under ~2,500.
 - **Check (after apply):** one execution by hand with `{"platforms": ["BoilerRoom"],
   "max_fetches": 5}`: 5 pages in `bronze/html/`, a committed run with `quality.json` passing.
-  Then the clean-job check on S3 bronze (`src.check_bronze_clean` reading the S3 copy).
+  Done 2026-12-08. Then the clean-job check on S3 bronze:
+  `uv run python -m src.check_bronze_clean --s3 <bucket>` (read-only, nothing downloaded).
+
+#### Backfill (planned 2026-12-08; starts after 1001tracklists replies)
+No new code: the backfill is extra hand-started executions with a larger `max_fetches`. The
+planner already puts unfetched sets first, newest first, so each batch picks up where the last
+stopped. (The weekly 150 alone would take ~9 weeks for Boiler Room.)
+
+| | Value | Why |
+|---|---|---|
+| Batch | one platform, `max_fetches` 700 | ~2.3 h at ~12 s/page; commit parses 700 pages in ~1–4 min (0.08 s/page locally, plus S3 reads) against its 600 s timeout; ~6,300 history events (limit 25,000); a failed batch wastes at most 700 requests |
+| Spacing | one batch per night, never two at once | one site, one crawl delay; adjust to what 1001tracklists asks |
+| Order | BoilerRoom, then Mixmag, HOR, ADE, TheLotRadio, KioskRadio | Boiler Room replaces the legacy silver input; the next three are the ones ryser.id also covers (stage 6) |
+| Size (dry run 2026-12-08) | ~5,550 pages: BoilerRoom 1,475 to fetch (1,492 listed), Mixmag 482, HOR 452, ADE 2,785, TheLotRadio 317, KioskRadio 39 | ~18.5 h of fetching in ~8 nights: BoilerRoom 700, 700, then the rest of BoilerRoom + TheLotRadio + KioskRadio; Mixmag + HOR; ADE 4 × 700 last |
+| Cost | under $0.20 per 1,000 pages | ~5 state transitions per page ($0.025 per 1,000); Lambda within the free tier; S3 puts negligible |
+
+Steps:
+1. **Once: copy the local 1001tracklists bronze to S3**, so the AWS planner doesn't fetch the
+   ~35 locally fetched sets again. Keys are immutable and run ids unique, so nothing is
+   overwritten (`aws s3 sync` without `--delete`).
+2. **Size it:** `uv run python -m src.scrapers.cli run --platform all --dry-run` (one listing
+   request per station, nothing written) prints how many sets each station would fetch.
+3. **Each batch:** start an execution with `{"platforms": ["<platform>"], "max_fetches": 700}`;
+   when it succeeds, run `check_bronze_clean --s3 <bucket> --platform <platform>`.
+4. **Stop rules:** an aborted run (5 bot-check pages or 403s in a row) or a 429 pattern stops
+   the backfill until we've heard from the site; a failed quality check is fixed before the
+   next batch.
+5. **Done when** a dry run shows no new sets for any station. Then enable the weekly schedule,
+   and write silver from S3 bronze (`src.main --raw-source bronze` reads local bronze today:
+   sync `bronze/` down or add an `--s3` option first).
 
 ### Stage 5: more platforms and sites
 - Add the next station's config entry; check its parse warnings on a sample before the full run.
@@ -791,12 +820,21 @@ Rules, first that holds wins (`src/set_dates/match.py`):
 - Not yet read by the clean job: wiring `set_dates.parquet` into silver (only `set_date` from
   `high` / `medium` rows) is the next step, together with stage 6.
 
-### Stage 6: cross-site deduplication (silver)
-- The same set can be listed on two sites (or two source pages). Match on
-  `(normalised DJ, set_date, platform)` plus track overlap; keep one, record the mapping.
-- This is a silver concern and belongs in the clean job, but it relies on the bronze columns
-  from stage 3.
-- **Check:** dedup stats (rows in vs out) with a threshold on how much may collapse.
+### Stage 6: match sets across sites, then supplement 1001tracklists (silver)
+Two steps, not just de-duplication:
+1. **Match.** Link each ryser.id / Brizm set to its 1001tracklists set (the same set on two
+   sites). Keys: `(normalised DJ, set_date, platform)` plus track overlap; the set date join
+   (`src/set_dates/`, video id first) supplies the dates the other sites lack. Output a mapping
+   table (1001tracklists `set_id` ↔ other site's `set_id`, match method, confidence); a set
+   counts once.
+2. **Supplement.** 1001tracklists stays the primary record. Matched sets gain what the other
+   sites add, e.g. ryser.id's machine-identified tracks filling 1001tracklists' unreleased IDs
+   or missing rows. Sets only on ryser.id / Brizm are added once they have a `set_date`. Every
+   row keeps its source site (ryser.id credited wherever shown).
+- A silver concern (the clean job), relying on the bronze columns from stage 3 and the
+  backfill (few matches until it lands).
+- **Check:** match stats (matched / unmatched per site, method mix), rows supplemented per
+  site, and a threshold on how many sets may collapse.
 
 ---
 

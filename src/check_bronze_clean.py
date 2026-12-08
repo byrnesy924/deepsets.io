@@ -2,6 +2,10 @@
 
     uv run python -m src.check_bronze_clean    # every 1001tracklists platform with data
     uv run python -m src.check_bronze_clean --platform BoilerRoom Mixmag
+    uv run python -m src.check_bronze_clean --s3 <bucket>    # bronze the AWS scraper wrote
+
+``--s3`` reads ``s3://<bucket>/bronze/`` (terraform output ``private_bucket``) with your AWS
+profile; read-only, nothing is downloaded to ``data/``.
 
 Steps: load the bronze current view -> parse the track strings (``track_parser``) -> clean
 (``clean_data`` with ``parsed_tracks``; its side files go to a temporary folder) -> silver
@@ -78,9 +82,11 @@ def compare_with_silver(bronze: pd.DataFrame, silver: pd.DataFrame) -> dict:
     }
 
 
-def run_check(platforms: list[str] | None = None, root: Path | None = None) -> dict:
+def run_check(
+    platforms: list[str] | None = None, root: Path | None = None, *, storage=None
+) -> dict:
     sources = [s for s in tracklists_sources() if platforms is None or s[1].lower() in platforms]
-    raw, manifests = load_bronze_sources(sources, root)
+    raw, manifests = load_bronze_sources(sources, root, storage=storage)
     parsed = parse_bronze_set_lists(raw, cbd.load_no_split_names())
     with scratch_paths():
         df = cbd.clean_data(raw, save_visualisation=False, parsed_tracks=parsed)
@@ -88,6 +94,7 @@ def run_check(platforms: list[str] | None = None, root: Path | None = None) -> d
     latest = latest_silver_run()
     quality = check_quality(df, previous_rows=latest.manifest["rows"] if latest else None)
     report = {
+        "bronze_read_from": f"s3://{storage.bucket}" if storage is not None else "local",
         "bronze_runs_read": len(manifests),
         "platforms": df["platforms"].value_counts().to_dict(),
         "rows": len(df),
@@ -133,9 +140,15 @@ def _print(report: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--platform", nargs="+", help="platform names (default: all with data)")
+    parser.add_argument("--s3", metavar="BUCKET", help="read bronze from this S3 bucket")
     args = parser.parse_args(argv)
     platforms = [p.lower() for p in args.platform] if args.platform else None
-    report = run_check(platforms)
+    storage = None
+    if args.s3:
+        from src.storage import S3Storage
+
+        storage = S3Storage(args.s3)
+    report = run_check(platforms, storage=storage)
     _print(report)
     failed = report["silver_critical_failure"] or report["graph"]["contract_problems"]
     print("RESULT:", "FAIL" if failed else "PASS (nothing written to silver)")

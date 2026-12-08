@@ -48,9 +48,21 @@ Watch it in the Step Functions console (each step's input and output) or
 `scraper_schedule_enabled = true` once 1001tracklists has been asked (scraper design, open
 decision 5). A failed execution emails `deepsets-alerts`.
 
+**Backfill** (after 1001tracklists replies; plan in the scraper design, stage 4 "Backfill"):
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+# once: local 1001tracklists bronze -> S3 (immutable keys; no --delete)
+aws s3 sync data/raw/bronze/html/site=1001tracklists "s3://$bucket/bronze/html/site=1001tracklists"
+aws s3 sync data/raw/bronze/runs/site=1001tracklists "s3://$bucket/bronze/runs/site=1001tracklists"
+# one batch per night, one platform at a time (~2.3 h each)
+aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"max_fetches\": 700}'
+uv run python -m src.check_bronze_clean --s3 $bucket --platform BoilerRoom   # after each batch
+```
+
 **Bronze → silver** is deliberate, never automatic:
 ```powershell
 uv run python -m src.check_bronze_clean                      # parse, clean, silver checks, graph build: writes nothing
+uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
 uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
 ```
 Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.

@@ -233,23 +233,30 @@ BRONZE_TO_LEGACY = {
 
 
 def load_bronze_set_lists(
-    root: Path | None = None, site: str = "1001tracklists", platform: str = "BoilerRoom"
-) -> tuple[pd.DataFrame, list[Path]]:
+    root: Path | None = None,
+    site: str = "1001tracklists",
+    platform: str = "BoilerRoom",
+    *,
+    storage=None,
+) -> tuple[pd.DataFrame, list[Path | str]]:
     """The bronze current view as the legacy set-list columns ``clean_br_data`` expects.
 
+    Reads local bronze under ``root`` (default ``data/raw/``), or any ``storage`` from
+    ``src/storage.py``, e.g. ``S3Storage(bucket)`` for the bronze the AWS scraper writes.
     Returns the frame (legacy columns first, then ``set_id``, ``site``, ``platform``,
     ``set_url`` and the bronze track columns) and the manifests of the bronze runs read, for
-    the silver lineage record.
+    the silver lineage record: local paths, or ``s3://bucket/key`` strings.
     """
     from src.scrapers.bronze_store import MANIFEST, BronzeStore, RunRef
     from src.storage import LocalStorage
 
     root = PATHS.raw.dir if root is None else Path(root)
-    store = BronzeStore(LocalStorage(root))
+    store = BronzeStore(storage or LocalStorage(root))
+    where = f"s3://{storage.bucket}" if hasattr(storage, "bucket") else str(root)
     view = store.current_view(site, platform)
     if view["sets"].empty:
         raise FileNotFoundError(
-            f"No committed bronze runs for {site}/{platform} under {root}. Run: "
+            f"No committed bronze runs for {site}/{platform} under {where}. Run: "
             "uv run python -m src.scrapers.cli run --platform " + platform
         )
     sets = view["sets"][["set_id", "site", "platform", "set_url", "dj_raw", "set_date"]]
@@ -259,7 +266,10 @@ def load_bronze_set_lists(
     legacy = list(BRONZE_TO_LEGACY.values())
     df = df[legacy + [c for c in df.columns if c not in legacy]]
     run_ids = sorted(set(view["sets"]["run_id"]))
-    manifests = [root / RunRef(site, platform, r).key(MANIFEST) for r in run_ids]
+    keys = [RunRef(site, platform, r).key(MANIFEST) for r in run_ids]
+    manifests = (
+        [f"{where}/{k}" for k in keys] if hasattr(storage, "bucket") else [root / k for k in keys]
+    )
     return df.reset_index(drop=True), manifests
 
 
@@ -295,8 +305,8 @@ def dedupe_bronze_sets(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_bronze_sources(
-    sources: list[tuple[str, str]], root: Path | None = None
-) -> tuple[pd.DataFrame, list[Path]]:
+    sources: list[tuple[str, str]], root: Path | None = None, *, storage=None
+) -> tuple[pd.DataFrame, list[Path | str]]:
     """``load_bronze_set_lists`` over several ``(site, platform)`` pairs, de-duplicated by set.
 
     Pairs with no committed runs are skipped; at least one must have data. Returns the frame
@@ -305,7 +315,7 @@ def load_bronze_sources(
     frames, manifests, missing = [], [], []
     for site, platform in sources:
         try:
-            df, read = load_bronze_set_lists(root, site, platform)
+            df, read = load_bronze_set_lists(root, site, platform, storage=storage)
         except FileNotFoundError:
             missing.append(f"{site}/{platform}")
             continue
