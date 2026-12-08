@@ -19,6 +19,8 @@ export type ChatContext = {
   island: number | null;
   filter: { types: string[]; minWeight: number } | null;
   path: { from: string; to: string; nodes: string[] } | null;
+  /** Sent only while a link's songs are open. */
+  selectedEdge?: { type: string; source: string; target: string };
 };
 
 export type ChatRequest = {

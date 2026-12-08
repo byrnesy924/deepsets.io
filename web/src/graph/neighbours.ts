@@ -12,7 +12,13 @@ export const RELATIONS: readonly { relation: Relation; label: string }[] = [
   { relation: 'b2b', label: 'Back to back with' },
 ];
 
-export type Neighbour = { id: string; label: string; weight: number };
+export type Neighbour = {
+  id: string;
+  label: string;
+  weight: number;
+  /** The link's key in the graph. */
+  edge: string;
+};
 export type NeighbourGroup = { relation: Relation; label: string; items: Neighbour[] };
 
 /**
@@ -22,20 +28,20 @@ export type NeighbourGroup = { relation: Relation; label: string; items: Neighbo
  */
 export function neighbourGroups(graph: BrGraph, id: string): NeighbourGroup[] {
   const byRelation = new Map<Relation, Neighbour[]>();
-  const add = (relation: Relation, other: string, weight: number) => {
+  const add = (relation: Relation, other: string, weight: number, edge: string) => {
     const list = byRelation.get(relation) ?? [];
-    list.push({ id: other, label: graph.getNodeAttribute(other, 'label'), weight });
+    list.push({ id: other, label: graph.getNodeAttribute(other, 'label'), weight, edge });
     byRelation.set(relation, list);
   };
 
-  graph.forEachOutEdge(id, (_e, a, _s, target) =>
-    add(a.kind === 'played' ? 'played' : 'remixed', target, a.weight),
+  graph.forEachOutEdge(id, (e, a, _s, target) =>
+    add(a.kind === 'played' ? 'played' : 'remixed', target, a.weight, e),
   );
-  graph.forEachInEdge(id, (_e, a, source) =>
-    add(a.kind === 'played' ? 'playedBy' : 'remixedBy', source, a.weight),
+  graph.forEachInEdge(id, (e, a, source) =>
+    add(a.kind === 'played' ? 'playedBy' : 'remixedBy', source, a.weight, e),
   );
-  graph.forEachUndirectedEdge(id, (_e, a, source, target) =>
-    add(a.kind === 'b2b' ? 'b2b' : 'collab', source === id ? target : source, a.weight),
+  graph.forEachUndirectedEdge(id, (e, a, source, target) =>
+    add(a.kind === 'b2b' ? 'b2b' : 'collab', source === id ? target : source, a.weight, e),
   );
 
   return RELATIONS.flatMap(({ relation, label }) => {

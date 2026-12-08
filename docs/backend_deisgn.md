@@ -358,7 +358,8 @@ The front end never computes edges, communities or positions. If a feature needs
 artists are linked.
 - `GET` takes `type`, `source`, `target` (the edge's identity in the graph), optional `limit`
   (default 50) and `cursor`. `POST …:batch` takes `{ edges: [{type, source, target}], limit }`
-  (≤ 50 edges, per-edge `limit` default 20).
+  (≤ 50 edges, per-edge `limit` default 20) and returns `{ results: [...] }`, one per edge in
+  request order.
 - Response per edge: `{ graphVersion, edge: {type, source, target}, total, plays: [...], nextCursor? }`.
   `total` equals the edge's `weight` in that graph version.
 - Play: `{ date, dj: string[], artist, track, remixer?, position?, setKey? }`, newest first. `dj`
@@ -417,7 +418,7 @@ presses Send, never derived from the user's text.
 | `island` | the island picked in the Islands list | none picked |
 | `filter` | link types shown and "linked at least N times" | filters off |
 | `path` | the path drawn in the details panel (`nodes` capped at 50) | no path |
-| `selectedEdge` | the link whose songs panel is open (stage 9) | no edge selected |
+| `selectedEdge` | the link whose songs panel is open (stage 9) | no edge selected (the field is omitted) |
 
 The back end passes `context` to the model as a description of the user's view (e.g. "The user
 has Ben UFO selected and is showing only back-to-back links"). The LLM decides whether it is

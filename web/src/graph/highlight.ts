@@ -18,6 +18,10 @@ export type Reducers = {
 
 /** Everything that changes how the graph is drawn, from strongest to weakest precedence. */
 export type View = {
+  /** The link whose songs are open: drawn above everything else, including a path. */
+  selectedEdge?: string | null;
+  /** The link under the pointer. */
+  hoveredEdge?: string | null;
   /** A path between two artists: only it is drawn in full. */
   path?: ArtistPath | null;
   selectedId?: string | null;
@@ -46,6 +50,21 @@ export type View = {
  * artists without a passing link are hidden too.
  */
 export function viewReducers(graph: BrGraph, view: View): Reducers {
+  const base = baseReducers(graph, view);
+  const hovered = view.hoveredEdge ?? null;
+  if (hovered === null) return base;
+  const colour = (view.palette ?? PALETTES.dark).workedTogetherEdge;
+  return {
+    nodeReducer: base.nodeReducer,
+    edgeReducer: (edge, data) => {
+      const drawn = base.edgeReducer(edge, data);
+      if (edge !== hovered || drawn.hidden) return drawn;
+      return { ...drawn, color: colour, size: (drawn.size ?? data.size) * 2, zIndex: 3 };
+    },
+  };
+}
+
+function baseReducers(graph: BrGraph, view: View): Reducers {
   const palette = view.palette ?? PALETTES.dark;
   const filter = view.filter ?? NO_FILTER;
   const crossEdges = view.crossEdges ?? 'all';
@@ -66,6 +85,17 @@ export function viewReducers(graph: BrGraph, view: View): Reducers {
       zIndex: directed ? 1 : 2,
     };
   };
+
+  const selectedEdge = view.selectedEdge ?? null;
+  if (selectedEdge !== null && graph.hasEdge(selectedEdge)) {
+    const ends = new Set(graph.extremities(selectedEdge));
+    return {
+      nodeReducer: (node, data) =>
+        ends.has(node) ? { ...data, forceLabel: true, zIndex: 2 } : dim(data),
+      edgeReducer: (edge, data) =>
+        edge === selectedEdge ? styleLink(data, true, 3.5) : { ...data, hidden: true },
+    };
+  }
 
   const path = view.path ?? null;
   if (path !== null) {

@@ -16,6 +16,8 @@ type Props = {
   children?: ReactNode;
   onSelect: (id: string) => void;
   onClose: () => void;
+  /** Open a link's songs; null when that feature is off. */
+  onOpenEdge: ((edge: string) => void) | null;
 };
 
 /**
@@ -30,6 +32,7 @@ export function DetailsPanel({
   communityCount,
   onSelect,
   onClose,
+  onOpenEdge,
   children,
 }: Props) {
   const node = graph.getNodeAttributes(nodeId);
@@ -79,7 +82,12 @@ export function DetailsPanel({
       {children}
       <div className="flex-1 space-y-5 overflow-y-auto p-4">
         {groups.map((group) => (
-          <RelationList key={group.relation} group={group} onSelect={onSelect} />
+          <RelationList
+            key={group.relation}
+            group={group}
+            onSelect={onSelect}
+            onOpenEdge={onOpenEdge}
+          />
         ))}
       </div>
     </aside>
@@ -89,9 +97,11 @@ export function DetailsPanel({
 function RelationList({
   group,
   onSelect,
+  onOpenEdge,
 }: {
   group: NeighbourGroup;
   onSelect: (id: string) => void;
+  onOpenEdge: ((edge: string) => void) | null;
 }) {
   const [expanded, setExpanded] = useState(false);
   const items = expanded ? group.items : group.items.slice(0, COLLAPSED_COUNT);
@@ -106,20 +116,30 @@ function RelationList({
       </h3>
       <ul className="space-y-0.5">
         {items.map((item) => (
-          <li key={item.id}>
+          <li key={item.id} className="flex items-baseline gap-1">
             <button
               type="button"
               onClick={() => onSelect(item.id)}
-              className="flex w-full items-baseline justify-between gap-2 rounded px-1.5 py-0.5 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent"
+              className="flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded px-1.5 py-0.5 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent"
             >
               <span className="truncate">{item.label}</span>
-              {item.weight > 1 && (
+              {item.weight > 1 && onOpenEdge === null && (
                 <span className="shrink-0 text-xs text-muted tabular-nums">
                   <span aria-hidden>×{item.weight}</span>
                   <span className="sr-only">, {item.weight} times</span>
                 </span>
               )}
             </button>
+            {onOpenEdge !== null && (
+              <button
+                type="button"
+                onClick={() => onOpenEdge(item.edge)}
+                aria-label={`${item.weight} ${item.weight === 1 ? 'song' : 'songs'}: ${group.label} ${item.label}`}
+                className="shrink-0 rounded px-1.5 text-xs text-muted tabular-nums hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                ♪ {item.weight}
+              </button>
+            )}
           </li>
         ))}
       </ul>
