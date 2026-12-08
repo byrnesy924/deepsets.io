@@ -49,6 +49,7 @@ from src.web_layout import (
     community_layout,
     undirected_weights,
 )
+from src.web_plays import build_plays, plays_hash
 
 COORD_BOUND = 1000.0  # positions are scaled into [-COORD_BOUND, COORD_BOUND]
 
@@ -175,6 +176,7 @@ def build_web_graph(
             "edges": len(edge_records),
             "communities": int(nodes["Community"].nunique()),
         },
+        "playsHash": plays_hash(build_plays(df)),
         "nodes": node_records,
         "edges": edge_records,
     }
@@ -212,6 +214,15 @@ def write_web_graph(payload: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def write_plays(shards: Mapping[str, bytes], folder: Path) -> None:
+    """The plays shards (``src/web_plays.py``), replacing any from an earlier export."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for stale in folder.glob("*.json"):
+        stale.unlink()
+    for name, data in shards.items():
+        (folder / f"{name}.json").write_bytes(data)
 
 
 def read_layout_state(path: Path) -> LayoutState | None:
@@ -285,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     out = PATHS.processed.web_graph
     write_web_graph(payload, out)
+    write_plays(build_plays(df), PATHS.processed.web_plays)
     assert layout.state is not None
     write_layout_state(layout.state, PATHS.processed.web_layout_state)
     stability = stability_report(previous, layout.state)

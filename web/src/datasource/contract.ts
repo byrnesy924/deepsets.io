@@ -37,6 +37,8 @@ const GraphPayloadSchema = v.object({
   // it existed still load (tolerant reader). parseGraphPayload fills it in; required from v2.
   graphVersion: v.optional(v.pipe(v.string(), v.minLength(1))),
   generatedAt: v.string(),
+  // Present when this build's edge plays are published (the songs feature needs it).
+  playsHash: v.optional(v.string()),
   source: v.string(),
   stats: v.object({ nodes: count, edges: count, communities: count }),
   nodes: v.array(NodeSchema),

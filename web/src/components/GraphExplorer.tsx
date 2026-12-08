@@ -30,13 +30,12 @@ import { SearchBox } from './SearchBox';
 
 type Props = { payload: GraphPayload; theme: ThemeName; intro: IntroPhase };
 
-const PLAYS_ON = PLAYS_URL !== null || PLAYS_MOCKED;
-
 // Debug mode shows the chat's tool calls (contract 6, `?debug=1`).
 const DEBUG = new URLSearchParams(window.location.search).get('debug') === '1';
 
 export default function GraphExplorer({ payload, theme, intro }: Props) {
   const palette = PALETTES[theme];
+  const playsOn = PLAYS_MOCKED || payload.playsHash !== undefined;
   // Built once per payload; theme changes recolour it in place (GraphCanvas).
   const graph = useMemo(() => buildGraph(payload), [payload]);
   const index = useMemo(() => createSearchIndex(graph), [graph]);
@@ -53,11 +52,11 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   });
   const [selectedEdge, setSelectedEdge] = useState<string | null>(() => {
     const fromUrl = readEdgeParam(window.location.search);
-    return PLAYS_ON && fromUrl !== null && graph.hasEdge(fromUrl) ? fromUrl : null;
+    return playsOn && fromUrl !== null && graph.hasEdge(fromUrl) ? fromUrl : null;
   });
   // Null while the mock chunk loads, and always when edge songs are off (config.ts).
   const [plays, setPlays] = useState<PlaysSource | null>(() =>
-    PLAYS_URL === null ? null : createApiPlaysSource(PLAYS_URL),
+    PLAYS_URL !== null && playsOn ? createApiPlaysSource(PLAYS_URL, payload.graphVersion) : null,
   );
   useEffect(() => {
     if (!PLAYS_MOCKED) return;
@@ -269,7 +268,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
         island={island}
         path={path}
         selectedEdge={selectedEdge}
-        onSelectEdge={PLAYS_ON ? setSelectedEdge : null}
+        onSelectEdge={playsOn ? setSelectedEdge : null}
         intro={intro}
       />
       <Legend graph={graph} palette={palette} />
@@ -302,7 +301,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
               communityCount={payload.stats.communities}
               onSelect={select}
               onClose={close}
-              onOpenEdge={PLAYS_ON ? setSelectedEdge : null}
+              onOpenEdge={playsOn ? setSelectedEdge : null}
             >
               <PathFinder
                 index={index}
