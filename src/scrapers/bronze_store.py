@@ -120,7 +120,7 @@ class BronzeStore:
         data = self.storage.get(key)
         if data is None:
             raise FileNotFoundError(key)
-        return gzip.decompress(data).decode("utf-8")
+        return gzip.decompress(data).decode("utf-8", "replace")  # as the live fetch decodes
 
     @staticmethod
     def fetched_at_from_key(key: str) -> datetime:

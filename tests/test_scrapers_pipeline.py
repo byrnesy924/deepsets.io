@@ -282,3 +282,41 @@ def test_a_set_listed_by_two_stations_is_one_row(store, tmp_path):
     )
     assert len(df) == 24 and set(df["platforms"]) == {"ADE|BoilerRoom"}
     assert len(manifests) == 2
+
+
+def _as_state_machine(store, clock, client_factory, platform="BoilerRoom", **plan_args):
+    """Run the Lambda handlers the way Step Functions does: JSON between every step, a new
+    client per call (a cold Lambda each time)."""
+    from src.scrapers import aws_lambda
+
+    event = {"platform": platform, **plan_args}
+    state = json.loads(json.dumps(aws_lambda.plan(event, store=store, client=client_factory())))
+    steps = 0
+    while not state["done"]:
+        state = aws_lambda.fetch(state, store=store, client=client_factory())
+        state = json.loads(json.dumps(state))
+        steps += 1
+    return state, steps, aws_lambda
+
+
+def test_lambda_steps_give_the_same_run_as_a_local_scrape(store, tmp_path):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    state, steps, aws_lambda = _as_state_machine(
+        store, clock, lambda: FakeClient(clock), max_fetches=1, force=["1qp11qkk"]
+    )
+    assert steps == 1 and state["cursor"] == 1 and state["aborted"] is None
+    summary = aws_lambda.commit(state, store=store)
+    assert summary["committed"] and summary["counts"]["parsed"] == 1
+    view = store.current_view("1001tracklists", "BoilerRoom")
+    assert list(view["sets"]["set_id"]) == [SET_ID] and len(view["tracklists"]) == 24
+    index = store.all_rows("1001tracklists", "BoilerRoom", "set_index")
+    assert len(index) == 15  # written by the plan step, kept by the commit
+
+
+def test_lambda_streak_survives_cold_starts_and_failed_runs_raise(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    state, steps, aws_lambda = _as_state_machine(store, clock, lambda: ChallengeClient(clock))
+    assert steps == cli.MAX_CONSECUTIVE_CHALLENGES and "in a row" in state["aborted"]
+    with pytest.raises(aws_lambda.RunNotCommitted, match="run_completed"):
+        aws_lambda.commit(state, store=store)
+    assert store.committed_runs("1001tracklists", "BoilerRoom") == []

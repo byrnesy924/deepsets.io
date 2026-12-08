@@ -190,3 +190,8 @@ infra/**/.terraform/
 infra/**/terraform.tfvars
 infra/**/backend.hcl
 infra/**/*.tfplan
+
+# Bronze scrape output (raw pages, API payloads, run tables). Private: never committed.
+# ryser.id's terms forbid republishing its tracklists as our own database; 1001tracklists
+# pages are third-party content too. On AWS, bronze lives in the private bucket.
+data/raw/bronze/
