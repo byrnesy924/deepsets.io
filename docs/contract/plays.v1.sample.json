@@ -1,0 +1,183 @@
+{
+  "1f": {
+    "played\tBenga\tCoki": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "34": {
+    "played\tSkream\tCoki": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "5b": {
+    "collab\tBjörk\tMala": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "5c": {
+    "played\tBen UFO\tJoy Orbison": [
+      {
+        "artist": "Joy Orbison",
+        "date": "2021-05-01",
+        "dj": [
+          "Ben UFO"
+        ],
+        "position": 1,
+        "track": "ID"
+      },
+      {
+        "artist": "Joy Orbison",
+        "date": "2019-03-02",
+        "dj": [
+          "Ben UFO"
+        ],
+        "position": 1,
+        "track": "First"
+      },
+      {
+        "artist": "Joy Orbison",
+        "date": "2019-03-02",
+        "dj": [
+          "Ben UFO"
+        ],
+        "position": 2,
+        "track": "Second"
+      }
+    ]
+  },
+  "79": {
+    "b2b\tBenga\tSkream": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "8e": {
+    "played\tBenga\tMala": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "9b": {
+    "played\tBenga\tBjörk": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "a0": {
+    "played\tSkream\tMala": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "d6": {
+    "played\tSkream\tBjörk": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "e2": {
+    "remixed\tCoki\tBjörk": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  },
+  "fc": {
+    "remixed\tCoki\tMala": [
+      {
+        "artist": "Mala & Björk",
+        "date": "2020-01-01",
+        "dj": [
+          "Skream",
+          "Benga"
+        ],
+        "position": 3,
+        "remixer": "Coki",
+        "track": "Tune (Coki Remix)"
+      }
+    ]
+  }
+}

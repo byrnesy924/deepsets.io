@@ -1,5 +1,5 @@
 // Where plays come from. `PlaysSource` is the seam (like GraphSource): the API one fetches;
-// the mock (mockPlays.ts) makes up clearly-labelled sample rows until the API exists.
+// the mock (mockPlays.ts) makes up clearly-labelled sample rows for development and tests.
 import * as v from 'valibot';
 import { GraphLoadError } from './errors';
 import { type EdgePlays, type EdgeRef, batchPlaysSchema, edgePlaysSchema } from './playsContract';
@@ -48,13 +48,13 @@ async function request<T>(
   return result.output;
 }
 
-/** `baseUrl` ends in /api/v1. */
-export function createApiPlaysSource(baseUrl: string): PlaysSource {
+/** `baseUrl` ends in /api/v1. `graphVersion`: the loaded map, so counts match its weights. */
+export function createApiPlaysSource(baseUrl: string, graphVersion: string): PlaysSource {
   const base = baseUrl.replace(/\/$/, '');
   return {
     mocked: false,
     load(edge, cursor, signal) {
-      const query = new URLSearchParams({ ...edge, limit: String(PAGE_SIZE) });
+      const query = new URLSearchParams({ ...edge, graphVersion, limit: String(PAGE_SIZE) });
       if (cursor !== null) query.set('cursor', cursor);
       return request(`${base}/edges/plays?${query}`, { signal }, edgePlaysSchema);
     },
@@ -64,7 +64,11 @@ export function createApiPlaysSource(baseUrl: string): PlaysSource {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ edges: edges.slice(0, BATCH_MAX_EDGES), limit: BATCH_PAGE_SIZE }),
+          body: JSON.stringify({
+            graphVersion,
+            edges: edges.slice(0, BATCH_MAX_EDGES),
+            limit: BATCH_PAGE_SIZE,
+          }),
           signal,
         },
         batchPlaysSchema,

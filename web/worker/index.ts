@@ -2,6 +2,7 @@
  * The Cloudflare Worker behind https://map.deepsets.io.
  *
  *   /graph/*      this code: read the file from R2 (the GRAPH binding), cached at the edge
+ *   /api/v1/edges/*  this code: the songs behind a link, read from R2 (plays.ts)
  *   /api/*        this code: pass the chat through to the Lambda (chatProxy.ts)
  *   everything    Cloudflare's static-asset handler serves dist/ directly; this code doesn't
  *   else          run at all (wrangler.jsonc: run_worker_first), so those requests are free
@@ -12,6 +13,7 @@
  */
 import { productionHeaders } from '../security/securityHeaders';
 import { proxyChat } from './chatProxy';
+import { PLAYS_PATH_PREFIX, servePlays } from './plays';
 
 // Only the parts of Cloudflare's runtime this file uses (ports): the tests pass fakes.
 export interface GraphObject {
@@ -109,6 +111,9 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname.startsWith('/graph/')) {
       return serveGraph(request, env.GRAPH, edgeCache(), (p) => ctx.waitUntil(p));
+    }
+    if (pathname.startsWith(PLAYS_PATH_PREFIX)) {
+      return servePlays(request, env.GRAPH, edgeCache(), (p) => ctx.waitUntil(p));
     }
     if (pathname.startsWith('/api/')) {
       const config = { origin: clean(env.CHAT_ORIGIN), secret: clean(env.CHAT_ORIGIN_SECRET) };

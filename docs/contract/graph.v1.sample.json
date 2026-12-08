@@ -1,5 +1,5 @@
 {
-  "graphVersion": "20260101T000000Z-dfc9dc3c",
+  "graphVersion": "20260101T000000Z-71938b76",
   "schemaVersion": 1,
   "generatedAt": "2026-01-01T00:00:00Z",
   "source": "cleaned_boiler_room_data.parquet",
@@ -8,6 +8,7 @@
     "edges": 11,
     "communities": 3
   },
+  "playsHash": "d6f301ec9a1c2c25",
   "nodes": [
     {
       "id": "Ben UFO",

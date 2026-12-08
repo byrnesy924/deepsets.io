@@ -67,7 +67,7 @@ version of it), and only the `GraphSource` implementation changes.
 | 6 | Chat UI (mocked) | Chat panel to contract part 6: streaming state machine, Markdown answers with clickable `node:`/`island:`/`path:` links, "Show on map" chips (the map moves only on click), thumbs up / down, debug tool panel; recorded mock streams | Done 2026-11-25 (mocked; see 6 below) |
 | 7 | Back-end integration | `ApiGraphSource`; chat against the real endpoint (built by the project owner to contract part 6.6) | |
 | 8 | Hosting and CI | Cloudflare Worker + R2 (planned as S3 + CloudFront; switched 2026-12-02), CSP/security headers, cache policy, CI gates (typecheck, lint, test, build, bundle budget, axe) | Done 2026-12-04: live at https://map.deepsets.io, deployed by CI on merge to `main` (see 8 below) |
-| 9 | Edge songs | Click an edge to see the plays behind it (date, DJ, artist – track); hover highlight on edges; per-step song lists in the path section | Built on a mock 2026-12-08; off in production until the plays API exists (see 9 below) |
+| 9 | Edge songs | Click an edge to see the plays behind it (date, DJ, artist – track); hover highlight on edges; per-step song lists in the path section | Built 2026-12-08; plays API added the same day, live after the next deploy and publish (see 9 below) |
 
 Stages 2–4 depend only on the contract, so they can go ahead while the back end is still
 changing. Stage 5 changes the contract (v2), so agree it with the data-engineering work first.
@@ -440,10 +440,10 @@ Built to contract part 6 against recorded streams; the real endpoint arrives in 
   panels open a path spanning the whole map (only in the tiny test fixture) isn't fully framed.
 
 ## Stage 9 in detail: edge songs (built on a mock)
-**Switch:** `VITE_PLAYS_URL` set → the real API; unset outside `--mode published` → sample rows,
-labelled "Sample data"; unset in production → the feature is off (no buttons, no edge hover,
-`?edge=` ignored). To launch, set `VITE_PLAYS_URL=/api/v1` for the published build and check the
-chat back end accepts `context.selectedEdge`.
+**Switch:** `--mode published` uses the real API (`/api/v1`), and offers songs only if the loaded
+graph has `playsHash` (published with its plays); `VITE_PLAYS_URL` overrides the base URL. Other
+modes show sample rows, labelled "Sample data". The chat back end ignores `context.selectedEdge`
+for now, so it accepts it.
 **Goal:** see *why* two artists are linked: the actual plays behind an edge. Click an edge and
 get the sets and songs; on a path, see the songs of every step.
 
@@ -653,11 +653,12 @@ The front end never computes edges, communities or positions. If a feature needs
 | `POST /chat` | streamed answer (SSE), see part 6 | GraphRAG chat |
 | `POST /chat/feedback` | `204`, see part 6.5 | thumbs up / down |
 
-**Edge plays (proposed, stage 9):** the plays behind one edge, so the front end can show why two
+**Edge plays (stage 9; implemented 2026-12-08):** the plays behind one edge, so the front end can show why two
 artists are linked.
-- `GET` takes `type`, `source`, `target` (the edge's identity in the graph), optional `limit`
-  (default 50) and `cursor`. `POST …:batch` takes `{ edges: [{type, source, target}], limit }`
-  (≤ 50 edges, per-edge `limit` default 20) and returns `{ results: [...] }`, one per edge in
+- `GET` takes `graphVersion` (of the loaded map), `type`, `source`, `target` (the edge's identity
+  in the graph), optional `limit` (default 50, max 100) and `cursor`. `POST …:batch` takes
+  `{ graphVersion, edges: [{type, source, target}], limit }` (≤ 50 edges, per-edge `limit`
+  default 20) and returns `{ results: [...] }`, one per edge in
   request order.
 - Response per edge: `{ graphVersion, edge: {type, source, target}, total, plays: [...], nextCursor? }`.
   `total` equals the edge's `weight` in that graph version.
@@ -665,6 +666,12 @@ artists are linked.
   has several names for a joint set. A set has no id in the data, so it is DJ + date (`setKey` is
   optional, for grouping).
 - Immutable per `graphVersion`, with an `ETag`. An edge not in that version returns `404`.
+- Served by the site's Worker (`web/worker/plays.ts`) from R2, not by the chat Lambda. The
+  exporter builds the plays from the same rows as the edge weights (`src/web_plays.py`), in up to
+  256 shard files; the publisher puts them at `plays/v1/<graphVersion>/<shard>.json` before moving
+  `latest.json`, and retention deletes them with their graph. Those files are never served as such.
+- The graph payload carries `playsHash` (additive to v1): a changed title or date gives a new
+  `graphVersion` even if no edge changes, and the front end offers songs only when it is present.
 
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.

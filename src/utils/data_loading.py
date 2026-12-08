@@ -89,6 +89,11 @@ class ProcessedDataPaths:
         return self.dir / "web" / "graph.v1.json"
 
     @property
+    def web_plays(self) -> Path:
+        """Folder of plays shards behind the graph's edges (src/web_plays.py)."""
+        return self.dir / "web" / "plays"
+
+    @property
     def web_graph_manifest(self) -> Path:
         """Lineage of the exported graph (silver run, flags, stability); uploaded on publish."""
         return self.dir / "web" / "graph.v1.manifest.json"
