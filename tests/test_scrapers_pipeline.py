@@ -1,0 +1,284 @@
+"""Bronze store and the scrape / seed / reparse steps end to end, on saved pages and a fake
+client (no network)."""
+
+import gzip
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from src.scrapers import cli
+from src.scrapers.bronze_store import MANIFEST, BronzeStore, RunRef
+from src.scrapers.http import FetchResult
+from src.scrapers.platforms import get_platform
+from src.scrapers.sites import onethousandone
+from src.storage import LocalStorage
+from src.utils.data_loading import load_bronze_set_lists
+
+FIXTURES = Path(__file__).parent / "fixtures" / "scrapers"
+PLATFORM = get_platform("BoilerRoom")
+SET_ID = "1001tracklists:1qp11qkk"
+
+
+def _bytes(name: str) -> bytes:
+    return gzip.open(FIXTURES / name, "rb").read()
+
+
+class FakeClient:
+    """Serves the listing (the 15 sets of the saved index page, as one AJAX response) and the
+    saved set page; every other set page is a 404."""
+
+    def __init__(self, now):
+        self.now = now
+        self.gets: list[str] = []
+        self.posts: list[dict] = []
+
+    def get(self, url):
+        self.gets.append(url)
+        if "/tracklist/1qp11qkk/" in url:
+            body = _bytes("1001tl_set_1qp11qkk.html.gz")
+            return FetchResult(url, self.now(), 200, "ok", body=body)
+        return FetchResult(url, self.now(), 404, "not_found")
+
+    def post(self, url, data, headers=None):
+        self.posts.append(data)
+        listing = _bytes("1001tl_index_boiler_room_p1.html.gz").decode("utf-8")
+        body = json.dumps({"success": True, "data": listing}).encode()
+        return FetchResult(url, self.now(), 200, "ok", body=body)
+
+
+class Clock:
+    def __init__(self, start):
+        self.t = start
+
+    def __call__(self):
+        self.t += timedelta(seconds=1)
+        return self.t
+
+
+@pytest.fixture
+def store(tmp_path):
+    return BronzeStore(LocalStorage(tmp_path))
+
+
+def test_html_is_immutable(store):
+    when = datetime(2026, 12, 6, tzinfo=UTC)
+    key = store.put_html("s", "abc", when, b"first")
+    assert store.put_html("s", "abc", when, b"second") == key
+    assert store.read_html(key) == "first"
+    assert key == "bronze/html/site=s/set_id=abc/fetched=20261206T000000Z.html.gz"
+    assert store.fetched_at_from_key(key) == when
+
+
+def test_failing_quality_blocks_the_commit(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    result = cli.scrape(store, FakeClient(clock), PLATFORM, max_fetches=150, now=clock)
+    # 15 sets listed; the fake has only one page, so 14 fetches are 404s: 1/15 ok.
+    assert result.counts["discovered"] == 15 and result.counts["fetchFailed"] == 14
+    fetch = next(c for c in result.quality["checks"] if c["name"] == "fetch_success_rate")
+    assert (fetch["level"], fetch["passed"]) == ("critical", False)
+    assert not result.committed
+    assert store.committed_runs("1001tracklists", "BoilerRoom") == []
+    assert store.storage.get(result.run.key("quality.json")) is not None  # kept for diagnosis
+
+
+def _scrape_one(store, clock):
+    """Fetch just the set the fake serves (forced to the front, cap 1)."""
+    return cli.scrape(
+        store, FakeClient(clock), PLATFORM, max_fetches=1, force=frozenset({SET_ID}), now=clock
+    )
+
+
+def test_scrape_flow(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    client = FakeClient(clock)
+    first = cli.scrape(store, client, PLATFORM, max_fetches=1, force=frozenset({SET_ID}), now=clock)
+    assert first.committed
+    # The whole listing in one request, from the newest set.
+    assert len(client.posts) == 1 and not client.gets[:-1]
+    assert (client.posts[0]["pos"], client.posts[0]["count"]) == (0, 10_000_000)
+    assert first.counts["discoveryStopReason"] == "end_of_listing"
+    assert [r.run_id for r in store.committed_runs("1001tracklists", "BoilerRoom")] == [
+        first.run.run_id
+    ]
+    view = store.current_view("1001tracklists", "BoilerRoom")
+    assert list(view["sets"]["set_id"]) == [SET_ID]
+    assert len(view["tracklists"]) == 24 and len(view["set_links"]) == 3
+
+    def decision_at(days_later: int):
+        when = Clock(clock.t + timedelta(days=days_later))
+        decisions, _ = cli.plan_run(store, FakeClient(when), PLATFORM, now=when)
+        d = next(d for d in decisions if d.ref.set_id == SET_ID)
+        return d.action, d.reason
+
+    # The set (2026-11-10) is 26 days old with one "Artist - ID" track.
+    assert decision_at(0) == ("skip", "recent_wait")  # < 30 days old, fetched < 7 days ago
+    assert decision_at(8) == ("skip", "open_ids_wait")  # now 34 days old: monthly
+    assert decision_at(31) == ("refetch", "open_ids_30d")
+
+
+# The site's bot check, as the legacy scraper cached it (HTTP 200, no tracklist).
+CHALLENGE = (
+    '<html><head><link rel="canonical" href="https://www.1001tracklists.com/tracklist/zz9/'
+    'x-2024-06-22.html"></head><body>Please wait, you will be forwarded to the requested page'
+    "</body></html>"
+)
+
+
+class ChallengeClient(FakeClient):
+    def get(self, url):
+        result = super().get(url)
+        if "/tracklist/" in url:
+            return FetchResult(url, self.now(), 200, "ok", body=CHALLENGE.encode())
+        return result
+
+
+def test_bot_check_pages_are_not_stored_and_stop_the_run(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    client = ChallengeClient(clock)
+    result = cli.scrape(store, client, PLATFORM, now=clock)
+    tracklist_gets = [u for u in client.gets if "/tracklist/" in u]
+    assert len(tracklist_gets) == cli.MAX_CONSECUTIVE_CHALLENGES  # stopped early
+    assert result.counts["parsed"] == 0 and not result.committed
+    assert store.storage.list("bronze/html/") == []
+
+
+def test_uncommitted_run_is_invisible(store):
+    run = RunRef("1001tracklists", "BoilerRoom", "20261206T000000Z")
+    store.write_table(run, "sets", [])
+    assert store.committed_runs("1001tracklists", "BoilerRoom") == []
+
+
+def test_seed_cache_and_reparse(store, tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    page = cache / "Funk Tribu @ Ghent, Boiler Room.html"
+    page.write_bytes(_bytes("1001tl_set_1v5fbbtk.html.gz"))  # cp1252, as the legacy cache
+    stamp = datetime(2024, 10, 20, tzinfo=UTC).timestamp()
+    os.utime(page, (stamp, stamp))
+    (cache / "not a set.html").write_text("<html></html>")
+    (cache / "bot check.html").write_text(CHALLENGE)
+
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    seeded = cli.seed_cache(store, PLATFORM, cache, now=clock)
+    assert seeded.committed and seeded.counts["fromCache"] == 1
+    sets = store.current_view("1001tracklists", "BoilerRoom")["sets"]
+    assert list(sets["set_id"]) == ["1001tracklists:1v5fbbtk"]
+    assert sets["fetched_at"].iloc[0] == datetime(2024, 10, 20, tzinfo=UTC)
+    html_key = sets["source_html_key"].iloc[0]
+    assert "set_id=1v5fbbtk/fetched=20241020T000000Z" in html_key
+    assert "Funk Tribu" in store.read_html(html_key)  # stored re-encoded as UTF-8
+
+    again = cli.reparse(store, PLATFORM, now=clock)
+    assert again.committed and again.counts["parsed"] == 1
+    view = store.current_view("1001tracklists", "BoilerRoom")
+    assert view["sets"]["run_id"].iloc[0] == again.run.run_id  # reparse wins the tie
+    assert len(view["tracklists"]) == 17
+
+
+def test_clean_job_reader(store, tmp_path):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    _scrape_one(store, clock)
+    df, manifests = load_bronze_set_lists(tmp_path)
+    assert list(df.columns[:6]) == ["TrackName", "Artist", "Genre", "Number", "DJ", "Date"]
+    assert len(df) == 24
+    first = df.iloc[0]
+    assert (first["TrackName"], first["DJ"], first["Date"], first["Number"]) == (
+        "Crazy P - Like A Fool",
+        "Channel Tres",
+        "2026-11-10",
+        1,
+    )
+    assert first["platform"] == "BoilerRoom" and first["set_id"] == SET_ID
+    assert len(manifests) == 1 and manifests[0].name == MANIFEST and manifests[0].is_file()
+
+
+class LimitedClient(FakeClient):
+    """The site's access limit on the listing request."""
+
+    def post(self, url, data, headers=None):
+        self.posts.append(data)
+        body = {"success": False, "message": "You have reached our access limit. Please create"}
+        return FetchResult(url, self.now(), 200, "ok", body=json.dumps(body).encode())
+
+
+def test_access_limit_still_works_through_the_backlog(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    assert _scrape_one(store, clock).committed  # 15 listed, 1 fetched, 14 in the backlog
+    client = LimitedClient(clock)
+    result = cli.scrape(store, client, PLATFORM, max_fetches=2, now=clock)
+    assert len(client.posts) == 1  # no retrying against the limit
+    assert result.counts["discoveryStopReason"] == "access_limit"
+    assert len([u for u in client.gets if "/tracklist/" in u]) == 2  # backlog sets fetched
+    assert result.committed
+    check = next(c for c in result.quality["checks"] if c["name"] == "discovery_complete")
+    assert (check["level"], check["passed"]) == ("warning", False)
+
+
+def test_onclick_link_is_used_when_the_title_link_is_missing():
+    html = (
+        '<div class="bItm action oItm" data-id="abc123" onclick="window.open('
+        "'/tracklist/abc123/dj-boiler-room-2026-01-01.html', '_self');\">"
+        '<img alt="DJ @ Boiler Room 2026-01-01 Artwork"></div>'
+    )
+    (entry,) = onethousandone.parse_index(html, "BoilerRoom")
+    assert entry.set_url == (
+        "https://www.1001tracklists.com/tracklist/abc123/dj-boiler-room-2026-01-01.html"
+    )
+    assert entry.set_title == "DJ @ Boiler Room 2026-01-01"
+
+
+def test_backlog_carries_unfetched_sets_to_the_next_run(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    first = _scrape_one(store, clock)  # 15 listed, 1 fetched, 14 over the cap
+    assert first.committed
+    # Next run: the walk yields nothing (e.g. access limit), yet the 14 are still planned.
+    decisions, _ = cli.plan_run(
+        store, None, PLATFORM, now=clock, discovery=onethousandone.Discovery([], "access_limit")
+    )
+    new = [d for d in decisions if d.reason == "new"]
+    assert len(new) == 14 and SET_ID not in {d.ref.set_id for d in new}
+
+
+def test_seed_index_from_saved_listing(store, tmp_path):
+    saved = tmp_path / "index.html"
+    saved.write_bytes(_bytes("1001tl_index_boiler_room_p1.html.gz"))
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    result = cli.seed_index(store, PLATFORM, saved, now=clock)
+    assert result.committed and result.counts["discovered"] == 15
+    assert result.counts["fetched"] == 0
+    assert len(cli.backlog(store, PLATFORM, exclude=set())) == 15
+
+
+def test_every_station_is_one_listing_request_by_source_id():
+    from src.scrapers.platforms import PLATFORMS, get_platforms
+
+    assert [p.platform for p in get_platforms(["all"])] == [p.platform for p in PLATFORMS]
+    assert [p.platform for p in get_platforms(["kioskradio", "ADE"])] == ["KioskRadio", "ADE"]
+    for platform in PLATFORMS:
+        assert f"/source/{platform.source_id}/" in platform.index_url
+        request = onethousandone.listing_request(platform, 5)
+        assert request["idScrollObject"] == platform.source_id
+    assert len({p.source_id for p in PLATFORMS}) == len({p.platform for p in PLATFORMS}) == 6
+
+
+def test_a_set_listed_by_two_stations_is_one_row(store, tmp_path):
+    from src.utils.data_loading import load_bronze_sources
+
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    for name in ("BoilerRoom", "ADE"):  # the fake lists the same sets under both
+        cli.scrape(
+            store,
+            FakeClient(clock),
+            get_platform(name),
+            max_fetches=1,
+            force=frozenset({SET_ID}),
+            now=clock,
+        )
+    df, manifests = load_bronze_sources(
+        [("1001tracklists", "BoilerRoom"), ("1001tracklists", "ADE")], tmp_path
+    )
+    assert len(df) == 24 and set(df["platforms"]) == {"ADE|BoilerRoom"}
+    assert len(manifests) == 2

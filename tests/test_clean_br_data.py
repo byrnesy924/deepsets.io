@@ -314,32 +314,56 @@ def test_clean_data_end_to_end(tmp_paths):
     assert tmp_paths.processed.fuzzy_matching.exists()
 
 
-def test_clean_data_featured_remixers_and_placeholders(tmp_paths):
+def test_clean_data_uses_trusted_track_parses(tmp_paths):
     raw = pd.DataFrame(
         {
-            "Number": ["1", "2", "3", "4"],
-            "DJ": ["Roman FlÃ¼gel", "Roman Flügel", "Jamie Jones & The Martinez Brothers", "X"],
-            "Artist": ["Carloh", "Unknown Artist", "Kool & The Gang", "Bicep"],
+            "Number": [1, 2, 3, 4],
+            "DJ": ["Ben UFO"] * 4,
+            # "Simon & Garfunkel" would be split by the regex; the parser keeps it whole.
+            "Artist": ["Simon & Garfunkel", "Rhyze", "Bicep & Objekt", "Kerri Chandler"],
             "TrackName": [
-                "Carloh ft. Mar Amk & Dan - Allone (Paul Mond Flip)",
-                "Unreleased",
-                "Celebration (Original Mix)",
-                "Bicep - Glue (Unreleased)",
+                "Simon & Garfunkel - Boxer",
+                "Rhyze - Free (Louie Vega Main Remix)",
+                "Bicep & Objekt - Glue",
+                "Kerri Chandler - Rain",
             ],
             "Genre": [np.nan] * 4,
             "Date": ["2020"] * 4,
+            "set_id": ["s"] * 4,  # bronze input: Number is the track_position
+        }
+    )
+    parsed = pd.DataFrame(
+        {
+            "set_id": ["s"] * 3,
+            "track_position": [1, 2, 3],
+            "title": ["Boxer", "Free", "Glue"],
+            "version_raw": [None, "Louie Vega Main Remix", None],
+            "artists": [["Simon & Garfunkel"], np.array(["Rhyze"]), ["Bicep"]],
+            "featured_artists": [[], ["Octahvia"], ["Objekt"]],
+            "remixers": [[], ["Louie Vega"], []],
+            "confidence": ["high", "medium", "low"],  # low: keep the regex result
         }
     )
     result = cbd.clean_data(
-        raw, save_visualisation=False, no_split_names=["Kool & The Gang"], merge_overrides=None
+        raw, save_visualisation=False, no_split_names=[], merge_overrides=None, parsed_tracks=parsed
     )
+    assert result.loc[0, "Artist0"] == "Simon & Garfunkel" and pd.isna(result.loc[0, "Artist1"])
+    # Featured artists stay on the row for display but are not artist (node) columns.
+    assert result.loc[1, "FeaturedArtists"] == "Octahvia"
+    assert not result.filter(regex=cbd.ARTIST_COL_REGEX).isin(["Octahvia"]).any().any()
+    assert result.loc[1, ["TrackName", "RemixOrEdit", "RemixOrEdit0"]].tolist() == [
+        "Free (Louie Vega Main Remix)",
+        "Louie Vega",
+        "Louie Vega",
+    ]
+    assert result.loc[2, ["Artist0", "Artist1"]].tolist() == ["Bicep", "Objekt"]  # regex path
+    assert pd.isna(result.loc[2, "FeaturedArtists"])  # low confidence: no parse used
+    assert result.loc[3, "Artist0"] == "Kerri Chandler"  # no parse: regex path
+    assert result["track_parse_confidence"].tolist()[:2] == ["high", "medium"]
+    assert result["track_parse_confidence"].iloc[2:].isna().all()
 
-    assert result.loc[0, ["Featured0", "Featured1"]].tolist() == ["Mar Amk", "Dan"]
-    assert result.loc[0, "RemixOrEdit0"] == "Paul Mond"
-    assert result.loc[0, "TrackName"] == "Allone (Paul Mond Flip)"
-    assert pd.isna(result.loc[1, "Artist0"]) and pd.isna(result.loc[1, "TrackName"])
-    assert result.loc[2, "Artist0"] == "Kool & The Gang" and pd.isna(result.loc[2, "RemixOrEdit0"])
-    assert result.loc[2, ["DJ0", "DJ1"]].tolist() == ["Jamie Jones", "The Martinez Brothers"]
-    assert result.loc[3, "TrackName"] == "Glue"
-    assert set(result["DJ0"].dropna()) >= {"Roman Flügel"}  # mojibake repaired, one spelling
-    assert "Roman FlÃ¼gel" not in set(result["DJ0"])
+
+def test_parsed_tracks_ignored_without_bronze_keys():
+    df = pd.DataFrame({"Number": [1], "Artist0": ["A"], "TrackName": ["T"]})
+    parsed = pd.DataFrame({"set_id": ["s"], "track_position": [1], "confidence": ["high"]})
+    assert cbd.apply_parsed_tracks(df, parsed) is df

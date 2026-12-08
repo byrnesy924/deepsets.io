@@ -1,0 +1,95 @@
+"""PoliteClient (src/scrapers/http.py) with a fake session: no network, no real sleeping."""
+
+import pytest
+
+from src.scrapers.http import BlockedError, PoliteClient
+
+ROBOTS = "User-agent: *\nAllow: /\nDisallow: /user/\n"
+
+
+class FakeResponse:
+    def __init__(self, status: int, body: bytes = b"", text: str = ""):
+        self.status_code, self.content, self.text = status, body, text
+
+
+class FakeSession:
+    def __init__(self, responses: list[int]):
+        self.headers: dict = {}
+        self.statuses = list(responses)
+        self.calls: list[tuple[str, str]] = []
+
+    def get(self, url, timeout):  # robots.txt only
+        self.calls.append(("GET", url))
+        return FakeResponse(200, text=ROBOTS)
+
+    def request(self, method, url, timeout, **kwargs):
+        self.calls.append((method, url))
+        return FakeResponse(self.statuses.pop(0), body=b"<html>ok</html>")
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+        self.sleeps: list[float] = []
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.t += s
+
+    def __call__(self):
+        return self.t
+
+
+def _client(statuses, **kwargs):
+    clock = FakeClock()
+    session = FakeSession(statuses)
+    client = PoliteClient(session=session, sleep=clock.sleep, clock=clock, jitter=0, **kwargs)
+    return client, session, clock
+
+
+def test_ok_and_honest_user_agent():
+    client, session, _ = _client([200])
+    result = client.get("https://site.test/tracklist/a/b.html")
+    assert result.ok and result.body == b"<html>ok</html>"
+    assert "deepsets" in session.headers["User-Agent"]
+    assert "Cookie" not in session.headers
+
+
+def test_waits_between_requests():
+    client, _, clock = _client([200, 200], min_delay=8)
+    client.get("https://site.test/a")
+    client.get("https://site.test/b")
+    assert sum(clock.sleeps) >= 16  # robots, a, b: two gaps of 8 s
+
+
+def test_disallowed_paths_are_never_requested():
+    client, session, _ = _client([])
+    result = client.get("https://site.test/user/someone/index.html")
+    assert result.outcome == "disallowed"
+    assert ("GET", "https://site.test/user/someone/index.html") not in session.calls
+
+
+def test_backs_off_on_429_then_succeeds():
+    client, _, clock = _client([429, 503, 200], backoffs=(30, 60))
+    result = client.get("https://site.test/a")
+    assert result.ok
+    assert 30 in clock.sleeps and 60 in clock.sleeps
+
+
+def test_gives_up_after_backoffs():
+    client, _, _ = _client([429, 429, 429], backoffs=(1, 1))
+    assert client.get("https://site.test/a").outcome == "rate_limited"
+
+
+def test_not_found_is_not_retried():
+    client, session, _ = _client([404])
+    assert client.get("https://site.test/a").outcome == "not_found"
+    assert len([c for c in session.calls if c[1] == "https://site.test/a"]) == 1
+
+
+def test_repeated_403_stops_the_run():
+    client, _, _ = _client([403, 403, 403], max_consecutive_403=3)
+    assert client.get("https://site.test/a").outcome == "blocked"
+    assert client.get("https://site.test/b").outcome == "blocked"
+    with pytest.raises(BlockedError):
+        client.get("https://site.test/c")

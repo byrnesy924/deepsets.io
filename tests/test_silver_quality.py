@@ -76,6 +76,18 @@ def test_artist0_null_rate_threshold(df):
     assert sq.has_critical_failure(sq.check_quality(bad))
 
 
+def test_unreleased_id_rows_do_not_count_as_missing_artists(df):
+    rows = [r for s in range(9) for r in _set(f"DJ {s}", f"2020-01-{s + 1:02d}", 20)]
+    bad = pd.DataFrame(rows + _set("X", "2020-02-01", 20, missing_artist=10))  # 5%
+    bad["id_status"] = "identified"
+    ids = bad.copy()
+    ids.loc[ids["Artist0"].isna(), "id_status"] = "full_id"  # "ID - ID": kept, not a gap
+    assert sq.has_critical_failure(sq.check_quality(bad))
+    check = by_name(sq.check_quality(ids))["null_rate:Artist0"]
+    assert check["passed"] and check["value"] == 0
+    assert check["detail"] == "10 unreleased-ID rows not counted"
+
+
 def test_track_name_nulls_only_warn(df):
     rows = [r for s in range(9) for r in _set(f"DJ {s}", f"2020-01-{s + 1:02d}", 20)]
     many_ids = pd.DataFrame(rows + _set("X", "2020-02-01", 20, missing_track=12))  # 6%
