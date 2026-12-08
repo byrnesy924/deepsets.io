@@ -1,0 +1,137 @@
+# The scraper: checks on every PR; on merge to main, `terraform apply` on infra/pipeline (the
+# three Lambdas, state machine, schedule and alarm). The local apply stays as the fallback.
+#
+# AWS access: OIDC as `deepsets-scraper-deployer` (infra/account/github_scraper_deployer.tf), only
+# in the `production` environment (main only). It can update the scraper's resources and read the
+# rest of the pipeline stack. Changes to anything else (bucket, publisher role), and creating or
+# deleting resources, fail here on purpose: apply those locally.
+#
+# Deploying never starts a scrape.
+#
+# Setup (once): repository variable TF_VERSION = your local `terraform version`; production
+# environment variables AWS_SCRAPER_DEPLOYER_ROLE_ARN and TF_STATE_BUCKET.
+name: scrapers
+
+on:
+  push:
+    branches: [main]
+    paths: # keep in step with pull_request below
+      - 'src/scrapers/**'
+      - 'src/storage.py'
+      - 'src/utils/data_loading.py'
+      - 'src/silver.py'
+      - 'src/build_scraper_lambda.py'
+      - 'src/build_chat_lambda.py'
+      - 'tests/test_scrapers_*.py'
+      - 'tests/fixtures/scrapers/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'infra/pipeline/**'
+      - '.github/workflows/scrapers.yml'
+  pull_request:
+    paths:
+      - 'src/scrapers/**'
+      - 'src/storage.py'
+      - 'src/utils/data_loading.py'
+      - 'src/silver.py'
+      - 'src/build_scraper_lambda.py'
+      - 'src/build_chat_lambda.py'
+      - 'tests/test_scrapers_*.py'
+      - 'tests/fixtures/scrapers/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'infra/pipeline/**'
+      - '.github/workflows/scrapers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scrapers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_IN_AUTOMATION: 'true' # terraform prints CI-friendly output
+  TF_INPUT: 'false' # never wait for input
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check src/scrapers src/build_scraper_lambda.py tests/test_scrapers_*.py
+      - name: Scraper tests
+        run: uv run pytest tests/test_scrapers_*.py
+      - name: Build the Lambda package (checks the 250 MB limit)
+        run: uv run python -m src.build_scraper_lambda
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION || 'latest' }}
+          terraform_wrapper: false
+      - name: Terraform format and validate (no AWS access)
+        run: |
+          terraform fmt -check -recursive infra/pipeline
+          terraform -chdir=infra/pipeline init -backend=false
+          terraform -chdir=infra/pipeline validate
+
+  deploy:
+    needs: checks
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+    # One deploy at a time; a newer merge waits instead of cutting a running apply off.
+    concurrency:
+      group: deploy-scrapers
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # the OIDC token AWS trusts
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION || 'latest' }}
+          terraform_wrapper: false
+
+      - name: Build the Lambda package
+        run: uv run python -m src.build_scraper_lambda
+
+      - name: AWS login (OIDC -> deepsets-scraper-deployer)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_SCRAPER_DEPLOYER_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Terraform plan
+        env:
+          STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra/pipeline init "-backend-config=bucket=$STATE_BUCKET"
+          terraform -chdir=infra/pipeline plan -out=pipeline.tfplan
+          {
+            echo '### infra/pipeline plan'
+            echo '```'
+            terraform -chdir=infra/pipeline show -no-color pipeline.tfplan | tail -n 40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform apply
+        run: terraform -chdir=infra/pipeline apply pipeline.tfplan
+
+      - name: Check the Lambdas took the update
+        run: |
+          for step in plan fetch commit; do
+            aws lambda wait function-updated --function-name "deepsets-scraper-$step"
+          done

@@ -45,10 +45,13 @@ locals {
   scraper_name = "deepsets-scraper"
   scraper_steps = {
     plan   = { memory = 1024, timeout = 300 } # reads every committed run of the platform
-    fetch  = { memory = 512, timeout = 300 }  # one page; up to 210 s of 429/5xx back-off
+    fetch  = { memory = 512, timeout = 420 }  # one page; worst case ~330 s: 4 x 30 s requests + 210 s back-off
     commit = { memory = 1024, timeout = 600 } # parses up to max_fetches pages
   }
   crawl_delay_seconds = 10 # robots.txt asks for 8; the client adds up to 4 more if reused warm
+  # Ceiling on all three roles below, since CI can write their policies
+  # (infra/account/github_scraper_deployer.tf: apply that first).
+  scraper_boundary_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${local.scraper_name}-boundary"
 }
 
 # --- Package: Lambda takes zips over 50 MB only from S3 -------------------------------------
@@ -75,17 +78,15 @@ data "aws_iam_policy_document" "scraper_assume" {
       type        = "Service"
       identifiers = ["lambda.amazonaws.com"]
     }
-    condition { # confused-deputy guard: only Lambdas in this account
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [data.aws_caller_identity.current.account_id]
-    }
+    # No aws:SourceAccount condition (unlike the Step Functions / Scheduler roles): Lambda is not
+    # documented to send it for execution roles, and attaching the role needs iam:PassRole here.
   }
 }
 
 resource "aws_iam_role" "scraper" {
-  name               = local.scraper_name
-  assume_role_policy = data.aws_iam_policy_document.scraper_assume.json
+  name                 = local.scraper_name
+  assume_role_policy   = data.aws_iam_policy_document.scraper_assume.json
+  permissions_boundary = local.scraper_boundary_arn
 }
 
 data "aws_iam_policy_document" "scraper" {
@@ -258,8 +259,9 @@ data "aws_iam_policy_document" "scraper_sfn_assume" {
 }
 
 resource "aws_iam_role" "scraper_sfn" {
-  name               = "${local.scraper_name}-sfn"
-  assume_role_policy = data.aws_iam_policy_document.scraper_sfn_assume.json
+  name                 = "${local.scraper_name}-sfn"
+  assume_role_policy   = data.aws_iam_policy_document.scraper_sfn_assume.json
+  permissions_boundary = local.scraper_boundary_arn
 }
 
 data "aws_iam_policy_document" "scraper_sfn" {
@@ -306,8 +308,9 @@ data "aws_iam_policy_document" "scraper_scheduler_assume" {
 }
 
 resource "aws_iam_role" "scraper_scheduler" {
-  name               = "${local.scraper_name}-scheduler"
-  assume_role_policy = data.aws_iam_policy_document.scraper_scheduler_assume.json
+  name                 = "${local.scraper_name}-scheduler"
+  assume_role_policy   = data.aws_iam_policy_document.scraper_scheduler_assume.json
+  permissions_boundary = local.scraper_boundary_arn
 }
 
 resource "aws_iam_role_policy" "scraper_scheduler" {
