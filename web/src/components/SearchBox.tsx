@@ -107,7 +107,7 @@ export function SearchBox({
         role="listbox"
         aria-label="Artists"
         hidden={!showList}
-        className="absolute inset-x-0 top-full mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface py-1 shadow-xl"
+        className="absolute inset-x-0 top-full z-20 mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface py-1 shadow-xl"
       >
         {results.length === 0 && (
           <li role="presentation" className="px-3 py-2 text-sm text-muted">
