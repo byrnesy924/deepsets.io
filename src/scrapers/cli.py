@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import sys
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from src.scrapers.models import (
     IndexEntry,
     ParsedSet,
     Platform,
+    SetRef,
 )
 from src.scrapers.platforms import get_platforms
 from src.scrapers.quality import run_checks
@@ -57,7 +59,13 @@ class RunResult:
     counts: dict
 
 
+BUILD_INFO = Path(__file__).with_name("_build_info.json")  # written into the Lambda zip
+
+
 def _git() -> dict:
+    """The code's commit: from git locally, from the build info in the Lambda package."""
+    if BUILD_INFO.exists():
+        return json.loads(BUILD_INFO.read_text(encoding="utf-8"))
     from src.silver import git_revision  # lazy: keeps the scraper import light
 
     return git_revision()
@@ -71,13 +79,17 @@ def write_run(
     started_at: datetime,
     parsed: list[ParsedSet],
     fetch_log: list[FetchLogRow],
-    index_rows: list,
+    index_rows: list | None,
     discovered: int | None,
     aborted: str | None = None,
     discovery_stop: str | None = None,
     now=_now,
+    index_file: dict | None = None,
 ) -> RunResult:
-    """Write a run's tables and quality report; commit it only if no critical check failed."""
+    """Write a run's tables and quality report; commit it only if no critical check failed.
+
+    ``index_file`` instead of ``index_rows``: the run's ``set_index`` was written earlier (by
+    ``plan_step``) and this is its manifest entry."""
     quality = run_checks(
         mode=mode,
         discovered=discovered,
@@ -87,7 +99,9 @@ def write_run(
         discovery_stop=discovery_stop,
     )
     files = {
-        "set_index": store.write_table(run, "set_index", index_rows),
+        "set_index": (
+            index_file if index_rows is None else store.write_table(run, "set_index", index_rows)
+        ),
         "fetch_log": store.write_table(run, "fetch_log", fetch_log),
         "sets": store.write_table(run, "sets", [p.set_row for p in parsed]),
         "set_links": store.write_table(run, "set_links", [lk for p in parsed for lk in p.links]),
@@ -197,7 +211,49 @@ def plan_run(
     return decisions, discovery
 
 
-def scrape(
+# ---------------------------------------------------------------- the run, as three steps
+# plan_step -> fetch_step (once per page) -> commit_step. Locally ``scrape`` loops over them
+# and the client's crawl delay paces the requests; on AWS each step is a Lambda and a Step
+# Functions Wait state paces them (docs/web_scraper_design.md, stage 4). Between steps the
+# only state is ``RunState`` (small JSON) plus the run's work files in bronze.
+
+WORK_PLAN = "_work/plan.json"
+
+
+def _work_fetch(cursor: int) -> str:
+    return f"_work/fetch/{cursor:05d}.json"
+
+
+@dataclass
+class RunState:
+    """Progress of one run, passed from step to step (the Step Functions state)."""
+
+    site: str
+    platform: str
+    run_id: str
+    started_at: str
+    discovered: int
+    discovery_stop: str
+    to_fetch: int
+    index_file: dict = field(default_factory=dict)
+    cursor: int = 0  # next item of the plan to fetch
+    streak: int = 0  # bot-check pages or 403s in a row
+    aborted: str | None = None
+    done: bool = False
+
+    @property
+    def run(self) -> RunRef:
+        return RunRef(self.site, self.platform, self.run_id)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RunState:
+        return cls(**{k: data[k] for k in cls.__dataclass_fields__ if k in data})
+
+
+def plan_step(
     store: BronzeStore,
     client,
     platform: Platform,
@@ -206,7 +262,8 @@ def scrape(
     max_fetches: int = recheck.DEFAULT_MAX_FETCHES,
     listing_count: int = site.FULL_LISTING_COUNT,
     now=_now,
-) -> RunResult:
+) -> RunState:
+    """Discover and plan; write the run's ``set_index`` and the list of pages to fetch."""
     started_at = now()
     run = RunRef(platform.site, platform.platform, compact_ts(started_at))
     decisions, discovery = plan_run(
@@ -218,7 +275,13 @@ def scrape(
         listing_count=listing_count,
         now=now,
     )
-    todo = [d for d in decisions if d.to_fetch]
+    todo = [
+        {"site_set_id": d.ref.site_set_id, "set_url": d.ref.set_url, "reason": d.reason}
+        for d in decisions
+        if d.to_fetch
+    ]
+    index_file = store.write_table(run, "set_index", [d.index_row(started_at) for d in decisions])
+    store.write_json(run, WORK_PLAN, {"items": todo})
     logger.info(
         "Run %s: %d sets listed (%s), %d to fetch",
         run.run_id,
@@ -226,71 +289,138 @@ def scrape(
         discovery.stop_reason,
         len(todo),
     )
+    return RunState(
+        site=platform.site,
+        platform=platform.platform,
+        run_id=run.run_id,
+        started_at=started_at.isoformat(),
+        discovered=len(discovery.entries),
+        discovery_stop=discovery.stop_reason,
+        to_fetch=len(todo),
+        index_file=index_file,
+        done=not todo,
+    )
 
-    parsed, fetch_log = [], []
-    challenges = 0
-    aborted = None
-    for i, decision in enumerate(todo, start=1):
-        ref = decision.ref
-        try:
-            result = client.get(ref.set_url)
-        except BlockedError as exc:
-            aborted = str(exc)
-            logger.error("Stopping: %s", exc)
-            fetch_log.append(
-                FetchLogRow(ref.set_id, ref.set_url, now(), 403, "blocked", None, None, None)
-            )
-            break
+
+def _read_json(store: BronzeStore, run: RunRef, name: str) -> dict:
+    data = store.storage.get(run.key(name))
+    if data is None:
+        raise FileNotFoundError(run.key(name))
+    return json.loads(data)
+
+
+def fetch_step(store: BronzeStore, client, state: RunState, *, now=_now) -> RunState:
+    """Fetch the next page of the plan: store its HTML (never a bot-check page) and its fetch
+    log row. Stops the run after ``MAX_CONSECUTIVE_CHALLENGES`` bot-check pages or 403s."""
+    if state.done:
+        return state
+    run = state.run
+    item = _read_json(store, run, WORK_PLAN)["items"][state.cursor]
+    ref = SetRef(state.site, state.platform, item["site_set_id"], item["set_url"])
+    key = sha = size = None
+    try:
+        result = client.get(ref.set_url)
+    except BlockedError as exc:
+        result = None
+        state.aborted = str(exc)
+        row = FetchLogRow(ref.set_id, ref.set_url, now(), 403, "blocked", None, None, None)
+    if result is not None:
         if result.ok and site.is_challenge_page(result.body.decode("utf-8", "replace")):
             result = replace(result, outcome="challenge", body=None)
-            challenges += 1
-        elif result.ok:
-            challenges = 0
-        key = sha = size = None
         if result.ok:
+            state.streak = 0
             key = store.put_html(ref.site, ref.site_set_id, result.fetched_at, result.body)
             sha, size = hashlib.sha256(result.body).hexdigest(), len(result.body)
+        elif result.outcome in ("challenge", "blocked"):
+            state.streak += 1
+        row = FetchLogRow(
+            ref.set_id,
+            ref.set_url,
+            result.fetched_at,
+            result.http_status,
+            result.outcome,
+            key,
+            sha,
+            size,
+        )
+    store.write_json(run, _work_fetch(state.cursor), asdict(row))
+    logger.info(
+        "[%d/%d] %s %s (%s)",
+        state.cursor + 1,
+        state.to_fetch,
+        row.outcome,
+        ref.set_id,
+        item["reason"],
+    )
+    state.cursor += 1
+    if state.aborted is None and state.streak >= MAX_CONSECUTIVE_CHALLENGES:
+        state.aborted = f"{state.streak} bot-check pages or 403s in a row"
+    if state.aborted:
+        logger.error("Stopping: %s; the site is refusing us", state.aborted)
+    state.done = state.aborted is not None or state.cursor >= state.to_fetch
+    return state
+
+
+def commit_step(store: BronzeStore, state: RunState, *, now=_now) -> RunResult:
+    """Parse every page this run stored, write the tables and quality report, and commit the
+    run if no critical check failed."""
+    run = state.run
+    fetch_log, parsed = [], []
+    for cursor in range(state.cursor):
+        data = _read_json(store, run, _work_fetch(cursor))
+        data["fetched_at"] = datetime.fromisoformat(data["fetched_at"])
+        row = FetchLogRow(**data)
+        fetch_log.append(row)
+        if row.outcome == "ok":
+            ref = site.set_ref_from_url(row.set_url, state.platform)
             parsed.append(
                 site.parse(
-                    result.body.decode("utf-8", "replace"),
+                    store.read_html(row.html_key),
                     ref,
-                    source_html_key=key,
-                    fetched_at=result.fetched_at,
+                    source_html_key=row.html_key,
+                    fetched_at=row.fetched_at,
                     parsed_at=now(),
                 )
             )
-        fetch_log.append(
-            FetchLogRow(
-                ref.set_id,
-                ref.set_url,
-                result.fetched_at,
-                result.http_status,
-                result.outcome,
-                key,
-                sha,
-                size,
-            )
-        )
-        logger.info("[%d/%d] %s %s (%s)", i, len(todo), result.outcome, ref.set_id, decision.reason)
-        if challenges >= MAX_CONSECUTIVE_CHALLENGES:
-            aborted = f"{challenges} bot-check pages in a row"
-            logger.error("Stopping: %s; the site is refusing us", aborted)
-            break
-
-    index_rows = [d.index_row(started_at) for d in decisions]
     return write_run(
         store,
         run,
         mode="incremental",
-        started_at=started_at,
+        started_at=datetime.fromisoformat(state.started_at),
         parsed=parsed,
         fetch_log=fetch_log,
-        index_rows=index_rows,
-        discovered=len(discovery.entries),
-        aborted=aborted,
-        discovery_stop=discovery.stop_reason,
+        index_rows=None,
+        index_file=state.index_file,
+        discovered=state.discovered,
+        aborted=state.aborted,
+        discovery_stop=state.discovery_stop,
         now=now,
     )
+
+
+def scrape(
+    store: BronzeStore,
+    client,
+    platform: Platform,
+    *,
+    force: frozenset[str] = frozenset(),
+    max_fetches: int = recheck.DEFAULT_MAX_FETCHES,
+    listing_count: int = site.FULL_LISTING_COUNT,
+    now=_now,
+) -> RunResult:
+    """One whole run locally: the same three steps the AWS state machine runs."""
+    state = plan_step(
+        store,
+        client,
+        platform,
+        force=force,
+        max_fetches=max_fetches,
+        listing_count=listing_count,
+        now=now,
+    )
+    while not state.done:
+        state = fetch_step(store, client, state, now=now)
+    return commit_step(store, state, now=now)
 
 
 def seed_index(store: BronzeStore, platform: Platform, index_file: Path, *, now=_now) -> RunResult:
