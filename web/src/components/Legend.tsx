@@ -64,7 +64,9 @@ export function Legend({ graph, palette }: Props) {
           >
             Size: how connected an artist is
           </Row>
-          <Row mark={<Line colour={palette.selectedEdge} />}>Line: linked in a live streamed set</Row>
+          <Row mark={<Line colour={palette.selectedEdge} />}>
+            Line: linked in a live streamed set
+          </Row>
           <Row mark={<Line colour={palette.bundle} width={3} />}>
             Zoomed out: strongest links between communities
           </Row>
