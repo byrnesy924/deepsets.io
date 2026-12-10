@@ -4,7 +4,8 @@ One package, three handlers, the same steps as a local run (``src.scrapers.cli``
 
     plan    {"platform": "BoilerRoom", "max_fetches"?: 150, "force"?: [...]} -> RunState
     fetch   RunState -> RunState            (one page; the state machine loops until "done")
-    commit  RunState -> {"runId", "committed", "counts", ...}   (raises if quality failed)
+    commit  RunState -> {"runId", "committed", "counts", "requests", "limitReached", ...}
+            (raises if quality failed; the state machine takes "requests" off the budget)
 
 The state machine waits between ``fetch`` calls (the crawl delay); the client's own delay is a
 second guard when a warm Lambda is reused. Bronze lives in the private bucket named by
@@ -39,7 +40,7 @@ def _store() -> BronzeStore:
 def _get_client() -> PoliteClient:
     global _client
     if _client is None:
-        _client = PoliteClient()
+        _client = cli.tracklists_client()
     return _client
 
 
@@ -70,6 +71,8 @@ def commit(event: dict, context=None, *, store=None) -> dict:
         "platform": result.run.platform,
         "committed": result.committed,
         "counts": result.counts,
+        "requests": result.requests,  # listing + pages: the state machine's budget
+        "limitReached": result.limit_reached,  # stopped at the site's access limit
         "failedChecks": [
             c["name"]
             for c in result.quality["checks"]

@@ -24,11 +24,11 @@ deploy never changes the graph.
 ### S. Scrape tracklists into bronze
 Bronze is the raw landing zone (Stage 1 below). Scraping never touches silver or the live map.
 
-**Locally** (writes `data/raw/bronze/`; ~25 min per station per 150 pages at the polite delay):
+**Locally** (writes `data/raw/bronze/`; at most 40 requests a run by default, ~8 min at the polite delay):
 ```powershell
 uv run python -m src.scrapers.cli run --platform all --dry-run          # what would be fetched; 1 request per station
-uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, up to 150 pages
-uv run python -m src.scrapers.cli run --platform Mixmag HOR --max-fetches 50
+uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, budget 40 requests
+uv run python -m src.scrapers.cli run --platform Mixmag HOR --budget 20 # budget shared by the two
 uv run python -m src.scrapers.cli reparse --platform BoilerRoom         # after a parser change: no requests
 ```
 Each run prints `Run <runId>: committed` (or `NOT committed`, with the failing check in
@@ -42,24 +42,42 @@ uv run python -m src.build_scraper_lambda                                # build
 terraform -chdir=infra/pipeline plan "-out=pipeline.tfplan"
 terraform -chdir=infra/pipeline apply pipeline.tfplan
 $sm = terraform -chdir=infra/pipeline output -raw scraper_state_machine_arn
-aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"max_fetches\": 5}'
+aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"budget\": 6}'
+```
+`budget` = requests to 1001tracklists for the whole execution, listings included, shared across
+`platforms` (default 40: the site answers ~48 set pages per visitor, then refuses for hours).
+The run stops at the first access-limit answer (401/206/429), commits what it fetched, skips the
+remaining platforms and fails the execution as the alert (`SiteLimitReached`).
+Why did a run fail or take long? The per-page fetch timeline (outcome x HTTP status, blocks
+of failures, pages per hour; from the run's `_work/fetch/` files, so it works on uncommitted runs
+too; no requests to the site):
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+uv run python -m src.scrapers.fetch_timeline --s3 $bucket --run-id <runId> --platform BoilerRoom
 ```
 Watch it in the Step Functions console (each step's input and output) or
-`aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The weekly schedule
-(`deepsets-scraper-weekly`, Monday 03:00) is created **disabled**: turn it on with
+`aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The daily schedule
+(`deepsets-scraper-daily`, 03:00 London, budget 40) is created **disabled**: turn it on with
 `scraper_schedule_enabled = true` once 1001tracklists has been asked (scraper design, open
 decision 5). A failed execution emails `deepsets-alerts`.
 
-**Backfill** (after 1001tracklists replies; plan in the scraper design, stage 4 "Backfill"):
+**Recover an uncommitted run's good pages** (no requests; e.g. a run that failed on
+`fetch_success_rate`): commits the run's `ok` pages as a new run.
+```powershell
+uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <runId> --s3 $bucket
+```
+
+**Backfill** (plan in the scraper design, stage 4 "Backfill"): the daily schedule *is* the
+backfill, 40 requests a day. To give Boiler Room the whole budget first, set
+`scraper_platforms = ["BoilerRoom"]` (plan, apply), and the full list once it's done.
 ```powershell
 $bucket = terraform -chdir=infra/pipeline output -raw private_bucket
 # once: local 1001tracklists bronze -> S3 (immutable keys; no --delete)
 aws s3 sync data/raw/bronze/html/site=1001tracklists "s3://$bucket/bronze/html/site=1001tracklists"
 aws s3 sync data/raw/bronze/runs/site=1001tracklists "s3://$bucket/bronze/runs/site=1001tracklists"
-# one batch per night, one platform at a time (~2.3 h each)
-aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"max_fetches\": 700}'
-uv run python -m src.check_bronze_clean --s3 $bucket --platform BoilerRoom   # after each batch
+uv run python -m src.check_bronze_clean --s3 $bucket --platform BoilerRoom   # now and then
 ```
+Don't run the local scraper on a day the schedule runs: the site's allowance is per visitor.
 
 **Bronze → silver** is deliberate, never automatic:
 ```powershell

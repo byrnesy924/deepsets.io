@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.scrapers.http import BlockedError, PoliteClient
+from src.scrapers.http import LIMIT_STATUSES, BlockedError, PoliteClient
 
 ROBOTS = "User-agent: *\nAllow: /\nDisallow: /user/\n"
 
@@ -79,6 +79,23 @@ def test_backs_off_on_429_then_succeeds():
 def test_gives_up_after_backoffs():
     client, _, _ = _client([429, 429, 429], backoffs=(1, 1))
     assert client.get("https://site.test/a").outcome == "rate_limited"
+
+
+@pytest.mark.parametrize("status", [401, 206, 429])
+def test_the_sites_access_limit_is_never_retried(status):
+    """1001tracklists answers 401/206 once its anonymous allowance is used (2026-12-09 run)."""
+    client, session, clock = _client(
+        [status, 200], backoffs=(30, 60), limit_statuses=LIMIT_STATUSES
+    )
+    result = client.get("https://site.test/a")
+    assert (result.outcome, result.http_status) == ("limited", status)
+    assert len([c for c in session.calls if c[1] == "https://site.test/a"]) == 1
+    assert 30 not in clock.sleeps
+
+
+def test_server_errors_are_still_retried_with_limit_statuses():
+    client, _, _ = _client([503, 200], backoffs=(1,), limit_statuses=LIMIT_STATUSES)
+    assert client.get("https://site.test/a").ok
 
 
 def test_not_found_is_not_retried():

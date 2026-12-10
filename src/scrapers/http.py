@@ -3,7 +3,11 @@
 - Honest User-Agent, no cookies, no browser imitation.
 - Obeys robots.txt (fetched once per client): a disallowed URL is never requested.
 - Waits ``min_delay`` + random jitter between requests (robots ``Crawl-delay`` if larger).
-- 429 / 5xx: backs off (30 s, 60 s, 120 s by default), then gives up and reports it.
+- ``limit_statuses``: the site's access-limit answers ("limited"), never retried; the caller
+  stops its run at the first one. 1001tracklists uses ``LIMIT_STATUSES`` (401 / 206 / 429: it
+  answers ~48 set pages, then 401/206 for hours; seen 2026-12-09).
+- 429 (when not a limit status) / 5xx / other errors: backs off (30 s, 60 s, 120 s by
+  default), then gives up and reports it.
 - Five 403s in a row raise ``BlockedError``: the site is refusing us, so the run stops.
 
 ``sleep``, ``clock`` and the session are injectable, so tests run instantly and offline. On
@@ -24,6 +28,10 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+# 1001tracklists' "you've had enough" answers: 401 (log in to see more), 206 (a cut-short
+# page, seen in the same refusal blocks) and 429 (too many requests).
+LIMIT_STATUSES = frozenset({206, 401, 429})
+
 USER_AGENT = "deepsets-boiler-room-scraper/1.0 (hobby research project; +https://map.deepsets.io)"
 
 
@@ -36,7 +44,7 @@ class FetchResult:
     url: str
     fetched_at: datetime
     http_status: int | None
-    outcome: str  # ok, not_found, blocked, rate_limited, error, disallowed
+    outcome: str  # ok, not_found, blocked, limited, rate_limited, error, disallowed
     body: bytes | None = None
     error: str | None = None
 
@@ -54,6 +62,7 @@ class PoliteClient:
         jitter: float = 4.0,
         backoffs: tuple[float, ...] = (30.0, 60.0, 120.0),
         max_consecutive_403: int = 5,
+        limit_statuses: frozenset[int] = frozenset(),
         timeout: float = 30.0,
         session: requests.Session | None = None,
         sleep=time.sleep,
@@ -66,6 +75,7 @@ class PoliteClient:
         self.jitter = jitter
         self.backoffs = backoffs
         self.max_consecutive_403 = max_consecutive_403
+        self.limit_statuses = limit_statuses
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
@@ -155,6 +165,8 @@ class PoliteClient:
             return FetchResult(url, fetched_at, status, "ok", body=response.content)
         if status == 404:
             return FetchResult(url, fetched_at, status, "not_found")
+        if status in self.limit_statuses:
+            return FetchResult(url, fetched_at, status, "limited", error=f"HTTP {status}")
         if status == 429:
             return FetchResult(url, fetched_at, status, "rate_limited")
         return FetchResult(url, fetched_at, status, "error", error=f"HTTP {status}")

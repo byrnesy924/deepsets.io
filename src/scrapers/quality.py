@@ -50,8 +50,13 @@ def run_checks(
     parsed: list[ParsedSet],
     aborted: str | None = None,
     discovery_stop: str | None = None,
+    limit_reached: str | None = None,
 ) -> dict:
     checks = [_check("run_completed", "critical", aborted is None, aborted or "ok")]
+    # Stopping at the site's access limit is expected behaviour, not a broken run: the pages
+    # fetched before it are kept (a warning, and the state machine alerts on it).
+    if limit_reached is not None:
+        checks.append(_check("site_limit_reached", "warning", False, limit_reached))
     complete = discovery_stop is None or discovery_stop in (
         "end_of_listing",
         "count_reached",
@@ -67,7 +72,8 @@ def run_checks(
             _check("discovery_found_sets", "critical", discovered > 0, f"{discovered} sets")
         )
 
-    attempts = [f for f in fetch_log if f.outcome != "cache"]
+    # "limited" = the site's quota answer, not a failed page; it ends the run (see http.py).
+    attempts = [f for f in fetch_log if f.outcome not in ("cache", "limited")]
     if attempts:
         ok = sum(f.outcome == "ok" for f in attempts)
         outcomes = dict(Counter(f.outcome for f in attempts))

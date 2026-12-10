@@ -1,21 +1,27 @@
 # The scraper (docs/web_scraper_design.md, stage 4): Step Functions runs the same three steps as
 # a local `uv run python -m src.scrapers.cli run`, writing bronze to the private bucket.
 #
-#   EventBridge Scheduler (weekly, created DISABLED) ──► state machine deepsets-scraper
-#     Map over platforms, ONE AT A TIME (one site, one crawl delay):
-#       plan   Lambda: list the platform's sets, choose what to fetch  (bronze/runs/…/_work)
-#       loop:  Wait 10 s ──► fetch Lambda (one page ──► bronze/html)  until done or refused
-#       commit Lambda: parse, tables, quality checks, _manifest.json (raises if quality fails)
-#     any platform not committed ──► the execution fails ──► alarm ──► deepsets-alerts email
+#   EventBridge Scheduler (daily, created DISABLED) ──► state machine deepsets-scraper
+#     platforms ONE AT A TIME, within ONE request budget (default 40) shared across them:
+#       plan   Lambda: list the platform's sets, choose its share of pages (bronze/runs/…/_work)
+#       loop:  Wait 10 s ──► fetch Lambda (one page ──► bronze/html)  until done, refused or
+#              the site's access limit (401/206/429: stop at the first one)
+#       commit Lambda: parse, tables, quality checks, _manifest.json (raises if quality fails;
+#              a limit stop still commits the pages fetched before it)
+#     a platform not committed, or the access limit hit ──► the rest are skipped, the execution
+#     fails ──► alarm ──► deepsets-alerts email
+#
+# Why a budget: 1001tracklists answers ~48 set pages per visitor, then 401/206 for 2-8 hours
+# (fetch timeline of run 20261208T230651Z). 40 requests a day stays under it.
 #
 # Build the package first:  uv run python -m src.build_scraper_lambda
 # Run by hand (no schedule needed):
 #   aws stepfunctions start-execution --state-machine-arn <scraper_state_machine_arn output> \
-#     --input '{"platforms": ["BoilerRoom"], "max_fetches": 5}'
+#     --input '{"platforms": ["BoilerRoom"], "budget": 40}'
 #
-# Cost (6 platforms x 150 pages a week): ~3,000 state transitions ($0.025 per 1,000, 4,000 a
-# month free) and ~1,800 GB-s of Lambda (400,000 free): about $0.10 a run, mostly free tier.
-# Wait states cost nothing while waiting. 1 alarm (10 free).
+# Cost (40 requests a day): ~250 state transitions a day, ~7,500 a month ($0.025 per 1,000,
+# 4,000 a month free: ~$0.10 a month) and ~600 GB-s of Lambda a month (400,000 free). Wait
+# states cost nothing while waiting. 1 alarm (10 free).
 
 variable "scraper_package" {
   description = "Scraper Lambda zip, relative to this folder (src/build_scraper_lambda.py)."
@@ -29,14 +35,14 @@ variable "scraper_platforms" {
   default     = ["BoilerRoom", "Mixmag", "HOR", "ADE", "TheLotRadio", "KioskRadio"]
 }
 
-variable "scraper_max_fetches" {
-  description = "Pages per platform per scheduled run (the recheck cap). Keep platforms x this under ~2,500: a Standard execution holds 25,000 history events, ~9 per page."
+variable "scraper_budget" {
+  description = "Requests to 1001tracklists per scheduled run, shared across the platforms (listings included). The site allows ~48 set pages per visitor before refusing for hours."
   type        = number
-  default     = 150
+  default     = 40
 }
 
 variable "scraper_schedule_enabled" {
-  description = "Run weekly. Off until 1001tracklists has been asked (scraper design, open decision 5)."
+  description = "Run daily. Off until 1001tracklists has been asked (scraper design, open decision 5)."
   type        = bool
   default     = false
 }
@@ -46,7 +52,7 @@ locals {
   scraper_steps = {
     plan   = { memory = 1024, timeout = 300 } # reads every committed run of the platform
     fetch  = { memory = 512, timeout = 420 }  # one page; worst case ~330 s: 4 x 30 s requests + 210 s back-off
-    commit = { memory = 1024, timeout = 600 } # parses up to max_fetches pages
+    commit = { memory = 1024, timeout = 600 } # parses the run's pages (~40 a day)
   }
   crawl_delay_seconds = 10 # robots.txt asks for 8; the client adds up to 4 more if reused warm
   # Ceiling on all three roles below, since CI can write their policies
@@ -154,91 +160,123 @@ locals {
     MaxAttempts     = 3
     BackoffRate     = 2
   }]
-  # A failed platform is recorded and the next one still runs; the execution fails at the end.
+  # Pages this platform may fetch: an even share of the budget left, minus its listing request
+  # (src/scrapers/cli.py platform_cap; unused shares roll forward to later platforms).
+  platform_cap = "$floor($budget / ($count($platforms) - $i)) - 1"
+
+  # A failed platform is recorded and stops the rest (a broken run or a refusing site is no
+  # reason to keep asking); the execution then fails, which fires the alarm.
   platform_failed = [{
     ErrorEquals = ["States.ALL"]
-    Next        = "PlatformFailed"
-    Output = {
-      platform  = "{% $states.input.platform %}"
-      committed = false
-      error     = "{% $states.errorOutput.Error %}"
-      cause     = "{% $states.errorOutput.Cause %}"
+    Assign = {
+      results = "{% $append($results, [{'platform': $platforms[$i], 'committed': false, 'error': $states.errorOutput.Error, 'cause': $states.errorOutput.Cause}]) %}"
+      i       = "{% $i + 1 %}"
+      stop    = true
     }
+    Next = "NextPlatform"
   }]
 
   scraper_definition = {
-    Comment       = "Scrape each platform in turn: plan, fetch one page at a time, commit."
+    Comment       = "Scrape platforms in turn within one request budget: plan, fetch one page at a time, commit."
     QueryLanguage = "JSONata"
-    StartAt       = "Platforms"
+    StartAt       = "Start"
     States = {
-      Platforms = {
-        Type           = "Map"
-        Items          = "{% $states.input.platforms %}"
-        MaxConcurrency = 1 # never two platforms at once: they share one site
-        ItemSelector = {
-          platform    = "{% $states.context.Map.Item.Value %}"
-          max_fetches = "{% $exists($states.input.max_fetches) ? $states.input.max_fetches : ${var.scraper_max_fetches} %}"
+      # Workflow variables carry the budget from platform to platform (a Map can't).
+      Start = {
+        Type = "Pass"
+        Assign = {
+          platforms = "{% $states.input.platforms %}"
+          budget    = "{% $exists($states.input.budget) ? $states.input.budget : ${var.scraper_budget} %}"
+          i         = 0
+          results   = []
+          stop      = false
         }
-        ItemProcessor = {
-          ProcessorConfig = { Mode = "INLINE" }
-          StartAt         = "Plan"
-          States = {
-            Plan = {
-              Type      = "Task"
-              Resource  = "arn:aws:states:::lambda:invoke"
-              Arguments = { FunctionName = aws_lambda_function.scraper["plan"].arn, Payload = "{% $states.input %}" }
-              Output    = "{% $states.result.Payload %}"
-              Retry     = local.lambda_retry
-              Catch     = local.platform_failed
-              Next      = "MorePages"
-            }
-            MorePages = {
-              Type    = "Choice"
-              Choices = [{ Condition = "{% $states.input.done %}", Next = "Commit" }]
-              Default = "CrawlDelay"
-            }
-            CrawlDelay = {
-              Type    = "Wait"
-              Seconds = local.crawl_delay_seconds
-              Next    = "Fetch"
-            }
-            Fetch = {
-              Type      = "Task"
-              Resource  = "arn:aws:states:::lambda:invoke"
-              Arguments = { FunctionName = aws_lambda_function.scraper["fetch"].arn, Payload = "{% $states.input %}" }
-              Output    = "{% $states.result.Payload %}"
-              Retry     = local.lambda_retry
-              Catch     = local.platform_failed
-              Next      = "MorePages"
-            }
-            Commit = {
-              Type      = "Task"
-              Resource  = "arn:aws:states:::lambda:invoke"
-              Arguments = { FunctionName = aws_lambda_function.scraper["commit"].arn, Payload = "{% $states.input %}" }
-              Output    = "{% $states.result.Payload %}"
-              Retry     = local.lambda_retry
-              Catch     = local.platform_failed
-              End       = true
-            }
-            PlatformFailed = { Type = "Pass", End = true }
-          }
-        }
-        Next = "AllCommitted"
+        Next = "NextPlatform"
       }
-      AllCommitted = {
+      NextPlatform = {
         Type = "Choice"
-        Choices = [{
-          Condition = "{% $count($states.input[committed = false]) > 0 %}"
-          Next      = "SomePlatformsFailed"
-        }]
+        Choices = [
+          { Condition = "{% $stop or $i >= $count($platforms) %}", Next = "Report" },
+          { Condition = "{% ${local.platform_cap} < 1 %}", Next = "SkipPlatform" },
+        ]
+        Default = "Plan"
+      }
+      SkipPlatform = {
+        Type   = "Pass" # its share is used up; later platforms get a larger share
+        Assign = { i = "{% $i + 1 %}" }
+        Next   = "NextPlatform"
+      }
+      Plan = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Arguments = {
+          FunctionName = aws_lambda_function.scraper["plan"].arn
+          Payload      = "{% {'platform': $platforms[$i], 'max_fetches': ${local.platform_cap}} %}"
+        }
+        Output = "{% $states.result.Payload %}"
+        Retry  = local.lambda_retry
+        Catch  = local.platform_failed
+        Next   = "MorePages"
+      }
+      MorePages = {
+        Type    = "Choice"
+        Choices = [{ Condition = "{% $states.input.done %}", Next = "Commit" }]
+        Default = "CrawlDelay"
+      }
+      CrawlDelay = {
+        Type    = "Wait"
+        Seconds = local.crawl_delay_seconds
+        Next    = "Fetch"
+      }
+      Fetch = {
+        Type      = "Task"
+        Resource  = "arn:aws:states:::lambda:invoke"
+        Arguments = { FunctionName = aws_lambda_function.scraper["fetch"].arn, Payload = "{% $states.input %}" }
+        Output    = "{% $states.result.Payload %}"
+        Retry     = local.lambda_retry
+        Catch     = local.platform_failed
+        Next      = "MorePages"
+      }
+      # Commits what was fetched, also when the run stopped at the site's access limit; that
+      # stops the remaining platforms (the limit is per visitor, not per platform).
+      Commit = {
+        Type      = "Task"
+        Resource  = "arn:aws:states:::lambda:invoke"
+        Arguments = { FunctionName = aws_lambda_function.scraper["commit"].arn, Payload = "{% $states.input %}" }
+        Output    = "{% $states.result.Payload %}"
+        Assign = {
+          results = "{% $append($results, [$states.result.Payload]) %}"
+          budget  = "{% $budget - $states.result.Payload.requests %}"
+          stop    = "{% $boolean($states.result.Payload.limitReached) %}"
+          i       = "{% $i + 1 %}"
+        }
+        Retry = local.lambda_retry
+        Catch = local.platform_failed
+        Next  = "NextPlatform"
+      }
+      Report = {
+        Type = "Choice"
+        Choices = [
+          { Condition = "{% $count($results[committed = false]) > 0 %}", Next = "SomePlatformsFailed" },
+          { Condition = "{% $stop %}", Next = "SiteLimitReached" },
+        ]
         Default = "Done"
       }
       SomePlatformsFailed = {
         Type  = "Fail"
         Error = "PlatformsNotCommitted"
-        Cause = "{% $string($states.input[committed = false]) %}"
+        Cause = "{% $string($results[committed = false]) %}"
       }
-      Done = { Type = "Succeed" }
+      # The pages before the limit are committed; failing the execution is just the alert.
+      SiteLimitReached = {
+        Type  = "Fail"
+        Error = "SiteLimitReached"
+        Cause = "{% $string($results[$boolean(limitReached)]) %}"
+      }
+      Done = {
+        Type   = "Succeed"
+        Output = "{% {'results': $results, 'budgetLeft': $budget} %}"
+      }
     }
   }
 }
@@ -290,7 +328,7 @@ resource "aws_sfn_state_machine" "scraper" {
   depends_on = [aws_iam_role_policy.scraper_sfn]
 }
 
-# --- Weekly schedule (created disabled) ----------------------------------------------------------
+# --- Daily schedule (created disabled) -----------------------------------------------------------
 
 data "aws_iam_policy_document" "scraper_scheduler_assume" {
   statement {
@@ -323,9 +361,9 @@ resource "aws_iam_role_policy" "scraper_scheduler" {
 }
 
 resource "aws_scheduler_schedule" "scraper" {
-  name                         = "${local.scraper_name}-weekly"
+  name                         = "${local.scraper_name}-daily"
   state                        = var.scraper_schedule_enabled ? "ENABLED" : "DISABLED"
-  schedule_expression          = "cron(0 3 ? * MON *)" # Monday 03:00 London, a quiet hour
+  schedule_expression          = "cron(0 3 * * ? *)" # 03:00 London every day, a quiet hour
   schedule_expression_timezone = "Europe/London"
   flexible_time_window {
     mode = "OFF"
@@ -333,9 +371,9 @@ resource "aws_scheduler_schedule" "scraper" {
   target {
     arn      = aws_sfn_state_machine.scraper.arn
     role_arn = aws_iam_role.scraper_scheduler.arn
-    input    = jsonencode({ platforms = var.scraper_platforms, max_fetches = var.scraper_max_fetches })
+    input    = jsonencode({ platforms = var.scraper_platforms, budget = var.scraper_budget })
     retry_policy {
-      maximum_retry_attempts = 0 # a missed week is picked up by next week's recheck rules
+      maximum_retry_attempts = 0 # a missed day is picked up by the next day's recheck rules
     }
   }
 }

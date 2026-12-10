@@ -4,8 +4,13 @@
     uv run python -m src.scrapers.cli run --platform BoilerRoom [--max-fetches 150]
     uv run python -m src.scrapers.cli run --platform Mixmag KioskRadio     # several, in turn
     uv run python -m src.scrapers.cli run --platform all                    # every platform
+    uv run python -m src.scrapers.cli run --platform all --budget 40        # requests, shared
     uv run python -m src.scrapers.cli seed-cache --platform BoilerRoom   # one-off migration
     uv run python -m src.scrapers.cli reparse --platform BoilerRoom      # after a parser change
+    uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <id> [--s3 <bucket>]
+
+``--budget`` caps the requests to the site for the whole command (listing requests included),
+shared across the platforms: 1001tracklists answers ~48 set pages, then refuses for hours.
 
 Output: the bronze layout under ``data/raw/bronze/`` (docs/web_scraper_design.md). Each step
 is a function taking a ``BronzeStore`` and a client, so tests drive it with fakes.
@@ -26,8 +31,8 @@ from pathlib import Path
 import pandas as pd
 
 from src.scrapers import recheck
-from src.scrapers.bronze_store import QUALITY, BronzeStore, RunRef, compact_ts
-from src.scrapers.http import BlockedError, PoliteClient
+from src.scrapers.bronze_store import MANIFEST, QUALITY, BronzeStore, RunRef, compact_ts
+from src.scrapers.http import LIMIT_STATUSES, BlockedError, PoliteClient
 from src.scrapers.models import (
     BRONZE_SCHEMA_VERSION,
     FetchLogRow,
@@ -45,6 +50,22 @@ from src.utils.data_loading import PATHS
 logger = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_CHALLENGES = 5  # bot-check pages in a row: stop, like repeated 403s
+# Requests to 1001tracklists per command / execution, shared across platforms (listing
+# requests included). The site answered ~48 set pages per visitor, then 401s for 2-8 hours
+# (2026-12-09); 40 stays under that with room for the listings.
+DEFAULT_BUDGET = 40
+
+
+def tracklists_client() -> PoliteClient:
+    """The 1001tracklists client: its access-limit answers end the run (no retries)."""
+    return PoliteClient(limit_statuses=LIMIT_STATUSES)
+
+
+def platform_cap(budget_left: int, platforms_left: int) -> int:
+    """Pages this platform may fetch: an even share of what's left of the budget, minus its
+    listing request. Unused shares roll forward to the later platforms. (The state machine
+    computes the same in JSONata: infra/pipeline/scraper.tf.)"""
+    return budget_left // max(platforms_left, 1) - 1
 
 
 def _now() -> datetime:
@@ -57,6 +78,13 @@ class RunResult:
     committed: bool
     quality: dict
     counts: dict
+    limit_reached: str | None = None  # stopped early at the site's access limit
+
+    @property
+    def requests(self) -> int:
+        """Requests to the site: the listing (when there was one) plus every page attempt."""
+        listing = 1 if self.counts.get("discovered") is not None else 0
+        return listing + self.counts["fetched"] + self.counts["fetchFailed"]
 
 
 BUILD_INFO = Path(__file__).with_name("_build_info.json")  # written into the Lambda zip
@@ -85,6 +113,7 @@ def write_run(
     discovery_stop: str | None = None,
     now=_now,
     index_file: dict | None = None,
+    limit_reached: str | None = None,
 ) -> RunResult:
     """Write a run's tables and quality report; commit it only if no critical check failed.
 
@@ -97,6 +126,7 @@ def write_run(
         parsed=parsed,
         aborted=aborted,
         discovery_stop=discovery_stop,
+        limit_reached=limit_reached,
     )
     files = {
         "set_index": (
@@ -139,7 +169,7 @@ def write_run(
             c["name"] for c in quality["checks"] if c["level"] == "critical" and not c["passed"]
         ]
         logger.error("Quality failed (%s); run %s NOT committed", ", ".join(failed), run.run_id)
-    return RunResult(run, committed, quality, counts)
+    return RunResult(run, committed, quality, counts, limit_reached)
 
 
 def _stored(store: BronzeStore, platform: Platform) -> dict[str, recheck.StoredSet]:
@@ -239,6 +269,7 @@ class RunState:
     cursor: int = 0  # next item of the plan to fetch
     streak: int = 0  # bot-check pages or 403s in a row
     aborted: str | None = None
+    limit_reached: str | None = None  # the site's access limit: stop, keep what was fetched
     done: bool = False
 
     @property
@@ -275,10 +306,14 @@ def plan_step(
         listing_count=listing_count,
         now=now,
     )
+    limit_reached = None
+    if listing_limited(discovery.stop_reason):
+        # The listing request itself hit the limit: page requests would too.
+        limit_reached = f"listing request: {discovery.stop_reason}"
     todo = [
         {"site_set_id": d.ref.site_set_id, "set_url": d.ref.set_url, "reason": d.reason}
         for d in decisions
-        if d.to_fetch
+        if d.to_fetch and limit_reached is None
     ]
     index_file = store.write_table(run, "set_index", [d.index_row(started_at) for d in decisions])
     store.write_json(run, WORK_PLAN, {"items": todo})
@@ -298,7 +333,15 @@ def plan_step(
         discovery_stop=discovery.stop_reason,
         to_fetch=len(todo),
         index_file=index_file,
+        limit_reached=limit_reached,
         done=not todo,
+    )
+
+
+def listing_limited(stop_reason: str | None) -> bool:
+    """Did discovery stop at the site's access limit (JSON message or a limit status)?"""
+    return bool(stop_reason) and (
+        stop_reason == "access_limit" or stop_reason.startswith("error: limited")
     )
 
 
@@ -311,7 +354,8 @@ def _read_json(store: BronzeStore, run: RunRef, name: str) -> dict:
 
 def fetch_step(store: BronzeStore, client, state: RunState, *, now=_now) -> RunState:
     """Fetch the next page of the plan: store its HTML (never a bot-check page) and its fetch
-    log row. Stops the run after ``MAX_CONSECUTIVE_CHALLENGES`` bot-check pages or 403s."""
+    log row. Stops the run after ``MAX_CONSECUTIVE_CHALLENGES`` bot-check pages or 403s, and
+    at the first sign of the site's access limit (keeping the pages fetched before it)."""
     if state.done:
         return state
     run = state.run
@@ -353,11 +397,20 @@ def fetch_step(store: BronzeStore, client, state: RunState, *, now=_now) -> RunS
         item["reason"],
     )
     state.cursor += 1
+    if row.outcome == "limited":
+        state.limit_reached = (
+            f"HTTP {row.http_status} on page {state.cursor} of {state.to_fetch} ({ref.set_id})"
+        )
+        logger.warning("Stopping at the site's access limit: %s", state.limit_reached)
     if state.aborted is None and state.streak >= MAX_CONSECUTIVE_CHALLENGES:
         state.aborted = f"{state.streak} bot-check pages or 403s in a row"
     if state.aborted:
         logger.error("Stopping: %s; the site is refusing us", state.aborted)
-    state.done = state.aborted is not None or state.cursor >= state.to_fetch
+    state.done = (
+        state.aborted is not None
+        or state.limit_reached is not None
+        or state.cursor >= state.to_fetch
+    )
     return state
 
 
@@ -395,6 +448,7 @@ def commit_step(store: BronzeStore, state: RunState, *, now=_now) -> RunResult:
         aborted=state.aborted,
         discovery_stop=state.discovery_stop,
         now=now,
+        limit_reached=state.limit_reached,
     )
 
 
@@ -507,6 +561,52 @@ def seed_cache(store: BronzeStore, platform: Platform, cache_dir: Path, *, now=_
     )
 
 
+def recover(store: BronzeStore, platform: Platform, run_id: str, *, now=_now) -> RunResult:
+    """Commit the pages an uncommitted run fetched, as a new run (no requests).
+
+    For a run that failed after fetching good pages (e.g. stopped by the site's access limit
+    before that stop kept what was fetched): its ``_work/fetch`` records name the stored HTML.
+    Only the ``ok`` pages are kept; the failed run's files stay as they are."""
+    failed = RunRef(platform.site, platform.platform, run_id)
+    if store.storage.get(failed.key(MANIFEST)) is not None:
+        raise ValueError(f"run {run_id} is committed; nothing to recover")
+    keys = [k for k in store.storage.list(failed.key("_work/fetch/")) if k.endswith(".json")]
+    if not keys:
+        raise FileNotFoundError(f"no fetch records under {failed.key('_work/fetch/')}")
+    started_at = now()
+    run = RunRef(platform.site, platform.platform, compact_ts(started_at))
+    fetch_log, parsed = [], []
+    for key in sorted(keys):
+        data = json.loads(store.storage.get(key))
+        data["fetched_at"] = datetime.fromisoformat(data["fetched_at"])
+        row = FetchLogRow(**data)
+        if row.outcome != "ok":
+            continue
+        fetch_log.append(row)
+        ref = site.set_ref_from_url(row.set_url, platform.platform)
+        parsed.append(
+            site.parse(
+                store.read_html(row.html_key),
+                ref,
+                source_html_key=row.html_key,
+                fetched_at=row.fetched_at,
+                parsed_at=now(),
+            )
+        )
+    logger.info("Recovering %d of %d pages from run %s", len(parsed), len(keys), run_id)
+    return write_run(
+        store,
+        run,
+        mode="recover",
+        started_at=started_at,
+        parsed=parsed,
+        fetch_log=fetch_log,
+        index_rows=[],
+        discovered=None,
+        now=now,
+    )
+
+
 def reparse(store: BronzeStore, platform: Platform, *, now=_now) -> RunResult:
     """Parse every set's newest stored page with the current parser (no requests)."""
     started_at = now()
@@ -562,7 +662,7 @@ def _print_plan(decisions: list[recheck.Decision], discovery: site.Discovery) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "seed-cache", "seed-index", "reparse"):
+    for name in ("run", "seed-cache", "seed-index", "reparse", "recover"):
         p = sub.add_parser(name)
         p.add_argument(
             "--platform",
@@ -572,7 +672,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         p.add_argument("--root", type=Path, default=PATHS.raw.dir, help="bronze root folder")
     run_p = sub.choices["run"]
-    run_p.add_argument("--max-fetches", type=int, default=recheck.DEFAULT_MAX_FETCHES)
+    run_p.add_argument(
+        "--budget",
+        type=int,
+        default=DEFAULT_BUDGET,
+        help="requests to the site for the whole command, shared across platforms",
+    )
+    run_p.add_argument(
+        "--max-fetches",
+        type=int,
+        default=recheck.DEFAULT_MAX_FETCHES,
+        help="extra cap on pages per platform",
+    )
     run_p.add_argument("--force", nargs="*", default=[], help="set ids to re-fetch regardless")
     run_p.add_argument("--dry-run", action="store_true", help="discover and plan only")
     run_p.add_argument(
@@ -587,46 +698,71 @@ def main(argv: list[str] | None = None) -> int:
     sub.choices["seed-index"].add_argument(
         "--index-file", type=Path, default=PATHS.scraper_cache.boiler_room_index_html
     )
+    sub.choices["recover"].add_argument("--run-id", required=True, help="the uncommitted run")
+    sub.choices["recover"].add_argument(
+        "--s3", metavar="BUCKET", help="bronze in this bucket (default: --root)"
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     platforms = get_platforms(args.platform)
-    if args.command in ("seed-cache", "seed-index") and len(platforms) != 1:
+    if args.command in ("seed-cache", "seed-index", "recover") and len(platforms) != 1:
         parser.error(f"{args.command} takes one platform")
-    store = BronzeStore(LocalStorage(args.root))
-    client = PoliteClient() if args.command == "run" else None  # one client: one crawl delay
+    if getattr(args, "s3", None):
+        from src.storage import S3Storage
+
+        store = BronzeStore(S3Storage(args.s3))
+    else:
+        store = BronzeStore(LocalStorage(args.root))
+    client = tracklists_client() if args.command == "run" else None  # one crawl delay
     ok = True
-    for platform in platforms:
+    budget = getattr(args, "budget", None)
+    for i, platform in enumerate(platforms):
         if len(platforms) > 1:
             print(f"== {platform.platform} ({platform.index_url})")
-        ok &= _run_command(args, store, client, platform)
+        cap = None
+        if args.command == "run":
+            cap = min(args.max_fetches, platform_cap(budget, len(platforms) - i))
+            if cap < 1:
+                print(f"Budget used up; {platform.platform} skipped")
+                continue
+        platform_ok, result = _run_command(args, store, client, platform, cap)
+        ok &= platform_ok
+        if result is not None and args.command == "run":
+            budget -= result.requests
+            if result.limit_reached:
+                print(
+                    f"Stopped at the site's access limit ({result.limit_reached}); the rest skipped"
+                )
+                break
     if client is not None:
         print(f"{client.requests_made} requests made")
     return 0 if ok else 1
 
 
-def _run_command(args, store: BronzeStore, client, platform: Platform) -> bool:
+def _run_command(
+    args, store: BronzeStore, client, platform: Platform, cap: int | None
+) -> tuple[bool, RunResult | None]:
     if args.command == "seed-cache":
         result = seed_cache(store, platform, args.cache_dir)
     elif args.command == "seed-index":
         result = seed_index(store, platform, args.index_file)
     elif args.command == "reparse":
         result = reparse(store, platform)
+    elif args.command == "recover":
+        result = recover(store, platform, args.run_id)
     else:
         force = frozenset(f if ":" in f else f"{platform.site}:{f}" for f in args.force)
-        options = dict(
-            force=force,
-            max_fetches=args.max_fetches,
-            listing_count=args.listing_count,
-        )
+        options = dict(force=force, max_fetches=cap, listing_count=args.listing_count)
         if args.dry_run:
+            options["max_fetches"] = args.max_fetches  # a dry run shows everything
             decisions, discovery = plan_run(store, client, platform, **options)
             _print_plan(decisions, discovery)
-            return True
+            return True, None
         result = scrape(store, client, platform, **options)
     status = "committed" if result.committed else "NOT committed (quality failed)"
     print(f"Run {result.run.run_id}: {status}; {result.counts}")
-    return result.committed
+    return result.committed, result
 
 
 if __name__ == "__main__":
