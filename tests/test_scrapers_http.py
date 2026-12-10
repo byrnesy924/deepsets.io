@@ -17,6 +17,7 @@ class FakeSession:
         self.headers: dict = {}
         self.statuses = list(responses)
         self.calls: list[tuple[str, str]] = []
+        self.sent_headers: list[dict] = []
 
     def get(self, url, timeout):  # robots.txt only
         self.calls.append(("GET", url))
@@ -24,6 +25,7 @@ class FakeSession:
 
     def request(self, method, url, timeout, **kwargs):
         self.calls.append((method, url))
+        self.sent_headers.append(kwargs.get("headers") or {})
         return FakeResponse(self.statuses.pop(0), body=b"<html>ok</html>")
 
 
@@ -110,3 +112,24 @@ def test_repeated_403_stops_the_run():
     assert client.get("https://site.test/b").outcome == "blocked"
     with pytest.raises(BlockedError):
         client.get("https://site.test/c")
+
+
+def test_account_cookie_goes_to_its_host_only_and_never_into_the_session():
+    client, session, _ = _client(
+        [200, 200], cookie="﻿Cookie: guid=abc; sid=xyz\n", cookie_host="site.test"
+    )
+    assert client.logged_in
+    client.post("https://site.test/ajax", data={}, headers={"X": "1"})
+    client.get("https://other.test/a")
+    assert session.sent_headers[0] == {"X": "1", "Cookie": "guid=abc; sid=xyz"}
+    assert "Cookie" not in session.sent_headers[1]
+    assert "Cookie" not in session.headers
+
+
+def test_no_cookie_is_anonymous_and_a_cookie_needs_a_host():
+    client, session, _ = _client([200], cookie="  ")
+    assert not client.logged_in
+    client.get("https://site.test/a")
+    assert "Cookie" not in session.sent_headers[0]
+    with pytest.raises(ValueError):
+        PoliteClient(cookie="guid=abc")

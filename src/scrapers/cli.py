@@ -4,10 +4,11 @@
     uv run python -m src.scrapers.cli run --platform BoilerRoom [--max-fetches 150]
     uv run python -m src.scrapers.cli run --platform Mixmag KioskRadio     # several, in turn
     uv run python -m src.scrapers.cli run --platform all                    # every platform
-    uv run python -m src.scrapers.cli run --platform all --budget 40        # requests, shared
+    uv run python -m src.scrapers.cli run --platform all --budget 100       # requests, shared
     uv run python -m src.scrapers.cli seed-cache --platform BoilerRoom   # one-off migration
     uv run python -m src.scrapers.cli reparse --platform BoilerRoom      # after a parser change
     uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <id> [--s3 <bucket>]
+    uv run python -m src.scrapers.cli run --platform BoilerRoom --anonymous  # without the cookie
 
 ``--budget`` caps the requests to the site for the whole command (listing requests included),
 shared across the platforms: 1001tracklists answers ~48 set pages, then refuses for hours.
@@ -22,6 +23,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import sys
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
@@ -52,13 +54,38 @@ logger = logging.getLogger(__name__)
 MAX_CONSECUTIVE_CHALLENGES = 5  # bot-check pages in a row: stop, like repeated 403s
 # Requests to 1001tracklists per command / execution, shared across platforms (listing
 # requests included). The site answered ~48 set pages per visitor, then 401s for 2-8 hours
-# (2026-12-09); 40 stays under that with room for the listings.
-DEFAULT_BUDGET = 40
+# (2026-12-09). 100 (2026-12-10): anonymously the run stops at that limit after ~48 pages
+# (one 401, no retries; the pages are kept); a logged-in account, if the site agrees, may
+# allow the rest.
+DEFAULT_BUDGET = 100
 
 
-def tracklists_client() -> PoliteClient:
+# The project account's session cookie (1001tracklists agreed, 2026-12-10): the browser's
+# whole ``Cookie`` request header for www.1001tracklists.com. Locally from .env; on AWS from
+# the SSM parameter named by COOKIE_PARAMETER (src/scrapers/aws_lambda.py).
+COOKIE_ENV = "TRACKLISTS_COOKIE"
+COOKIE_HOST = "www.1001tracklists.com"
+EXPIRED_HINT = (
+    "; the account cookie was sent, so it has probably expired: renew it "
+    "(TRACKLISTS_COOKIE in .env / the SSM parameter; docs/pipeline_map.md runbook S)"
+)
+
+
+def tracklists_client(cookie: str | None = None) -> PoliteClient:
     """The 1001tracklists client: its access-limit answers end the run (no retries)."""
-    return PoliteClient(limit_statuses=LIMIT_STATUSES)
+    return PoliteClient(limit_statuses=LIMIT_STATUSES, cookie=cookie, cookie_host=COOKIE_HOST)
+
+
+def local_cookie() -> str | None:
+    """The cookie from the environment or the project's .env (gitignored)."""
+    from dotenv import load_dotenv  # lazy: not in the Lambda package
+
+    load_dotenv(PATHS.env_file)
+    return os.environ.get(COOKIE_ENV) or None
+
+
+def _limit_note(client) -> str:
+    return EXPIRED_HINT if getattr(client, "logged_in", False) else ""
 
 
 def platform_cap(budget_left: int, platforms_left: int) -> int:
@@ -309,7 +336,7 @@ def plan_step(
     limit_reached = None
     if listing_limited(discovery.stop_reason):
         # The listing request itself hit the limit: page requests would too.
-        limit_reached = f"listing request: {discovery.stop_reason}"
+        limit_reached = f"listing request: {discovery.stop_reason}{_limit_note(client)}"
     todo = [
         {"site_set_id": d.ref.site_set_id, "set_url": d.ref.set_url, "reason": d.reason}
         for d in decisions
@@ -400,6 +427,7 @@ def fetch_step(store: BronzeStore, client, state: RunState, *, now=_now) -> RunS
     if row.outcome == "limited":
         state.limit_reached = (
             f"HTTP {row.http_status} on page {state.cursor} of {state.to_fetch} ({ref.set_id})"
+            + _limit_note(client)
         )
         logger.warning("Stopping at the site's access limit: %s", state.limit_reached)
     if state.aborted is None and state.streak >= MAX_CONSECUTIVE_CHALLENGES:
@@ -687,6 +715,9 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--force", nargs="*", default=[], help="set ids to re-fetch regardless")
     run_p.add_argument("--dry-run", action="store_true", help="discover and plan only")
     run_p.add_argument(
+        "--anonymous", action="store_true", help=f"don't send the {COOKIE_ENV} cookie"
+    )
+    run_p.add_argument(
         "--listing-count",
         type=int,
         default=site.FULL_LISTING_COUNT,
@@ -714,7 +745,12 @@ def main(argv: list[str] | None = None) -> int:
         store = BronzeStore(S3Storage(args.s3))
     else:
         store = BronzeStore(LocalStorage(args.root))
-    client = tracklists_client() if args.command == "run" else None  # one crawl delay
+    client = None
+    if args.command == "run":  # one client: one crawl delay
+        cookie = None if args.anonymous else local_cookie()
+        client = tracklists_client(cookie)
+        logged_in = getattr(client, "logged_in", False)
+        print("Logged in (account cookie)" if logged_in else "Anonymous (no cookie)")
     ok = True
     budget = getattr(args, "budget", None)
     for i, platform in enumerate(platforms):

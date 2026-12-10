@@ -22,6 +22,8 @@ locals {
     "arn:aws:iam::${local.scraper_account}:role/${local.scraper}${suffix}"
   ]
   scraper_data_bucket  = "arn:aws:s3:::boiler-room-data-${local.scraper_account}"
+  # The account cookie (infra/pipeline/scraper.tf; created by hand, never by Terraform or CI).
+  scraper_cookie_arn = "arn:aws:ssm:${local.scraper_arn_tail}:parameter/deepsets/scraper/1001tracklists-cookie"
   scraper_state_bucket = "arn:aws:s3:::boiler-room-tfstate-${local.scraper_account}"
 }
 
@@ -52,6 +54,26 @@ data "aws_iam_policy_document" "scraper_boundary" {
     sid       = "StartScrape"
     actions   = ["states:StartExecution"]
     resources = [local.scraper_machine_arn]
+  }
+  statement {
+    sid       = "ReadCookie"
+    actions   = ["ssm:GetParameter"]
+    resources = [local.scraper_cookie_arn]
+  }
+  statement {
+    sid       = "DecryptCookie"
+    actions   = ["kms:Decrypt"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ssm.${local.scraper_region}.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "kms:EncryptionContext:PARAMETER_ARN"
+      values   = [local.scraper_cookie_arn]
+    }
   }
 }
 
@@ -167,7 +189,7 @@ data "aws_iam_policy_document" "scraper_deployer" {
   statement {
     sid       = "Schedule"
     actions   = ["scheduler:GetSchedule", "scheduler:UpdateSchedule"]
-    resources = ["arn:aws:scheduler:${local.scraper_arn_tail}:schedule/default/${local.scraper}-weekly"]
+    resources = ["arn:aws:scheduler:${local.scraper_arn_tail}:schedule/default/${local.scraper}-daily"]
   }
   statement {
     sid       = "LogGroups"
