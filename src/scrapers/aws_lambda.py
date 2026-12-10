@@ -9,7 +9,10 @@ One package, three handlers, the same steps as a local run (``src.scrapers.cli``
 
 The state machine waits between ``fetch`` calls (the crawl delay); the client's own delay is a
 second guard when a warm Lambda is reused. Bronze lives in the private bucket named by
-``BRONZE_BUCKET``; credentials come from the Lambda's role.
+``BRONZE_BUCKET``; credentials come from the Lambda's role. The account cookie comes from the
+SSM SecureString named by ``COOKIE_PARAMETER`` (created by hand, not by Terraform, so the value
+never reaches the state file); without it the client is anonymous. Read once per cold start:
+a renewed cookie is picked up as Lambdas are replaced (or right away after a deploy).
 """
 
 from __future__ import annotations
@@ -37,10 +40,25 @@ def _store() -> BronzeStore:
     return BronzeStore(S3Storage(os.environ["BRONZE_BUCKET"]))
 
 
+def _cookie() -> str | None:
+    name = os.environ.get("COOKIE_PARAMETER")
+    if not name:
+        return None
+    import boto3  # from the Lambda runtime
+
+    ssm = boto3.client("ssm")
+    try:
+        return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        logging.warning("No %s parameter: scraping anonymously", name)
+        return None
+
+
 def _get_client() -> PoliteClient:
     global _client
     if _client is None:
-        _client = cli.tracklists_client()
+        _client = cli.tracklists_client(_cookie())
+        logging.info("1001tracklists client: %s", "logged in" if _client.logged_in else "anonymous")
     return _client
 
 

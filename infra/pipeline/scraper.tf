@@ -2,7 +2,7 @@
 # a local `uv run python -m src.scrapers.cli run`, writing bronze to the private bucket.
 #
 #   EventBridge Scheduler (daily, created DISABLED) ──► state machine deepsets-scraper
-#     platforms ONE AT A TIME, within ONE request budget (default 40) shared across them:
+#     platforms ONE AT A TIME, within ONE request budget (default 100) shared across them:
 #       plan   Lambda: list the platform's sets, choose its share of pages (bronze/runs/…/_work)
 #       loop:  Wait 10 s ──► fetch Lambda (one page ──► bronze/html)  until done, refused or
 #              the site's access limit (401/206/429: stop at the first one)
@@ -12,15 +12,16 @@
 #     fails ──► alarm ──► deepsets-alerts email
 #
 # Why a budget: 1001tracklists answers ~48 set pages per visitor, then 401/206 for 2-8 hours
-# (fetch timeline of run 20261208T230651Z). 40 requests a day stays under it.
+# (fetch timeline of run 20261208T230651Z). Budget 100: anonymously a run stops at that limit
+# (one 401, no retries, pages kept, SiteLimitReached alert); a logged-in account may allow 100.
 #
 # Build the package first:  uv run python -m src.build_scraper_lambda
 # Run by hand (no schedule needed):
 #   aws stepfunctions start-execution --state-machine-arn <scraper_state_machine_arn output> \
-#     --input '{"platforms": ["BoilerRoom"], "budget": 40}'
+#     --input '{"platforms": ["BoilerRoom"], "budget": 100}'
 #
-# Cost (40 requests a day): ~250 state transitions a day, ~7,500 a month ($0.025 per 1,000,
-# 4,000 a month free: ~$0.10 a month) and ~600 GB-s of Lambda a month (400,000 free). Wait
+# Cost (100 requests a day): ~600 state transitions a day, ~18,000 a month ($0.025 per 1,000,
+# 4,000 a month free: ~$0.35 a month) and ~600 GB-s of Lambda a month (400,000 free). Wait
 # states cost nothing while waiting. 1 alarm (10 free).
 
 variable "scraper_package" {
@@ -38,7 +39,7 @@ variable "scraper_platforms" {
 variable "scraper_budget" {
   description = "Requests to 1001tracklists per scheduled run, shared across the platforms (listings included). The site allows ~48 set pages per visitor before refusing for hours."
   type        = number
-  default     = 40
+  default     = 100
 }
 
 variable "scraper_schedule_enabled" {
@@ -52,12 +53,17 @@ locals {
   scraper_steps = {
     plan   = { memory = 1024, timeout = 300 } # reads every committed run of the platform
     fetch  = { memory = 512, timeout = 420 }  # one page; worst case ~330 s: 4 x 30 s requests + 210 s back-off
-    commit = { memory = 1024, timeout = 600 } # parses the run's pages (~40 a day)
+    commit = { memory = 1024, timeout = 600 } # parses the run's pages (up to ~100 a day)
   }
   crawl_delay_seconds = 10 # robots.txt asks for 8; the client adds up to 4 more if reused warm
   # Ceiling on all three roles below, since CI can write their policies
   # (infra/account/github_scraper_deployer.tf: apply that first).
   scraper_boundary_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${local.scraper_name}-boundary"
+  # The project account's session cookie (1001tracklists agreed, 2026-12-10), a SecureString
+  # encrypted with the AWS-managed aws/ssm key. Created and renewed BY HAND (runbook S), not
+  # here: an aws_ssm_parameter resource would copy the value into the state file.
+  scraper_cookie_parameter     = "/deepsets/scraper/1001tracklists-cookie"
+  scraper_cookie_parameter_arn = "arn:aws:ssm:eu-west-2:${data.aws_caller_identity.current.account_id}:parameter${local.scraper_cookie_parameter}"
 }
 
 # --- Package: Lambda takes zips over 50 MB only from S3 -------------------------------------
@@ -114,6 +120,26 @@ data "aws_iam_policy_document" "scraper" {
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
     resources = [for g in aws_cloudwatch_log_group.scraper : "${g.arn}:*"]
   }
+  statement {
+    sid       = "ReadCookie" # this one parameter, nothing else in Parameter Store
+    actions   = ["ssm:GetParameter"]
+    resources = [local.scraper_cookie_parameter_arn]
+  }
+  statement {
+    sid       = "DecryptCookie" # only through SSM, only for that parameter
+    actions   = ["kms:Decrypt"]
+    resources = ["*"] # the aws/ssm key; the conditions pin it to the parameter
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ssm.eu-west-2.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "kms:EncryptionContext:PARAMETER_ARN"
+      values   = [local.scraper_cookie_parameter_arn]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "scraper" {
@@ -139,7 +165,10 @@ resource "aws_lambda_function" "scraper" {
   timeout           = each.value.timeout
 
   environment {
-    variables = { BRONZE_BUCKET = aws_s3_bucket.private.bucket }
+    variables = {
+      BRONZE_BUCKET    = aws_s3_bucket.private.bucket
+      COOKIE_PARAMETER = local.scraper_cookie_parameter # missing parameter = anonymous
+    }
   }
   logging_config {
     log_format = "Text"

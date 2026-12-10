@@ -24,10 +24,10 @@ deploy never changes the graph.
 ### S. Scrape tracklists into bronze
 Bronze is the raw landing zone (Stage 1 below). Scraping never touches silver or the live map.
 
-**Locally** (writes `data/raw/bronze/`; at most 40 requests a run by default, ~8 min at the polite delay):
+**Locally** (writes `data/raw/bronze/`; at most 100 requests a run by default, ~20 min at the polite delay):
 ```powershell
 uv run python -m src.scrapers.cli run --platform all --dry-run          # what would be fetched; 1 request per station
-uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, budget 40 requests
+uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, budget 100 requests
 uv run python -m src.scrapers.cli run --platform Mixmag HOR --budget 20 # budget shared by the two
 uv run python -m src.scrapers.cli reparse --platform BoilerRoom         # after a parser change: no requests
 ```
@@ -45,7 +45,8 @@ $sm = terraform -chdir=infra/pipeline output -raw scraper_state_machine_arn
 aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"budget\": 6}'
 ```
 `budget` = requests to 1001tracklists for the whole execution, listings included, shared across
-`platforms` (default 40: the site answers ~48 set pages per visitor, then refuses for hours).
+`platforms` (default 100; anonymously the site answers ~48 set pages per visitor, then refuses
+for hours, so a run stops there and alerts: expected until an account is allowed).
 The run stops at the first access-limit answer (401/206/429), commits what it fetched, skips the
 remaining platforms and fails the execution as the alert (`SiteLimitReached`).
 Why did a run fail or take long? The per-page fetch timeline (outcome x HTTP status, blocks
@@ -57,9 +58,26 @@ uv run python -m src.scrapers.fetch_timeline --s3 $bucket --run-id <runId> --pla
 ```
 Watch it in the Step Functions console (each step's input and output) or
 `aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The daily schedule
-(`deepsets-scraper-daily`, 03:00 London, budget 40) is created **disabled**: turn it on with
+(`deepsets-scraper-daily`, 03:00 London, budget 100) is created **disabled**: turn it on with
 `scraper_schedule_enabled = true` once 1001tracklists has been asked (scraper design, open
 decision 5). A failed execution emails `deepsets-alerts`.
+
+**The account cookie** (1001tracklists agreed, 2026-12-10). Copy the whole `Cookie` request
+header of a tracklist page while logged in (Edge F12 → Network → the page's *document* request →
+Request Headers). Treat it like a password: never in the repo, a chat or a logged command.
+- Locally: `TRACKLISTS_COOKIE=<value>` in this checkout's `.env` (gitignored). `run` says
+  `Logged in (account cookie)`; `--anonymous` leaves it out.
+- On AWS: an SSM SecureString, created and renewed by hand (Terraform only knows its name, so
+  the value never reaches the state file). From the `.env`, without printing it:
+```powershell
+$line = Select-String -Path .env -Pattern '^TRACKLISTS_COOKIE=' | Select-Object -First 1
+$cookie = $line.Line.Split('=', 2)[1].Trim().Trim('"')
+aws ssm put-parameter --name /deepsets/scraper/1001tracklists-cookie --type SecureString --overwrite --value $cookie
+Remove-Variable cookie, line
+```
+  Lambdas read it on a cold start; a missing parameter means anonymous. A `SiteLimitReached`
+  alert that says "the account cookie was sent, so it has probably expired" means: log in
+  again, copy the new header, update `.env` and the parameter.
 
 **Recover an uncommitted run's good pages** (no requests; e.g. a run that failed on
 `fetch_success_rate`): commits the run's `ok` pages as a new run.
@@ -68,7 +86,7 @@ uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <runId>
 ```
 
 **Backfill** (plan in the scraper design, stage 4 "Backfill"): the daily schedule *is* the
-backfill, 40 requests a day. To give Boiler Room the whole budget first, set
+backfill, up to 100 requests a day (~48 pages anonymously). To give Boiler Room the whole budget first, set
 `scraper_platforms = ["BoilerRoom"]` (plan, apply), and the full list once it's done.
 ```powershell
 $bucket = terraform -chdir=infra/pipeline output -raw private_bucket

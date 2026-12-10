@@ -1,6 +1,7 @@
 """One polite HTTP client for every scraper.
 
-- Honest User-Agent, no cookies, no browser imitation.
+- Honest User-Agent, no browser imitation. No cookies, except an account's session cookie
+  when the site has agreed to it (``cookie``, sent to ``cookie_host`` only; never logged).
 - Obeys robots.txt (fetched once per client): a disallowed URL is never requested.
 - Waits ``min_delay`` + random jitter between requests (robots ``Crawl-delay`` if larger).
 - ``limit_statuses``: the site's access-limit answers ("limited"), never retried; the caller
@@ -35,6 +36,16 @@ LIMIT_STATUSES = frozenset({206, 401, 429})
 USER_AGENT = "deepsets-boiler-room-scraper/1.0 (hobby research project; +https://map.deepsets.io)"
 
 
+def _clean_cookie(value: str | None) -> str | None:
+    """The ``Cookie`` header value as pasted: drop a BOM, whitespace and a "Cookie:" prefix."""
+    if not value:
+        return None
+    value = value.lstrip("\ufeff").strip()
+    if value.lower().startswith("cookie:"):
+        value = value[len("cookie:") :].strip()
+    return value or None
+
+
 class BlockedError(RuntimeError):
     """Too many 403s in a row: stop the run rather than keep knocking."""
 
@@ -63,6 +74,8 @@ class PoliteClient:
         backoffs: tuple[float, ...] = (30.0, 60.0, 120.0),
         max_consecutive_403: int = 5,
         limit_statuses: frozenset[int] = frozenset(),
+        cookie: str | None = None,
+        cookie_host: str | None = None,
         timeout: float = 30.0,
         session: requests.Session | None = None,
         sleep=time.sleep,
@@ -76,6 +89,10 @@ class PoliteClient:
         self.backoffs = backoffs
         self.max_consecutive_403 = max_consecutive_403
         self.limit_statuses = limit_statuses
+        self._cookie = _clean_cookie(cookie)
+        self._cookie_host = cookie_host
+        if self._cookie and not cookie_host:
+            raise ValueError("a cookie needs the one host it may be sent to")
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
@@ -127,9 +144,16 @@ class PoliteClient:
     def post(self, url: str, data: dict, headers: dict | None = None) -> FetchResult:
         return self._request("POST", url, data=data, headers=headers)
 
+    @property
+    def logged_in(self) -> bool:
+        """Is an account cookie being sent? (A limit answer then likely means it expired.)"""
+        return self._cookie is not None
+
     def _request(self, method: str, url: str, **kwargs) -> FetchResult:
         if not self.allowed(url):
             return FetchResult(url, self._now(), None, "disallowed")
+        if self._cookie and urlsplit(url).hostname == self._cookie_host:
+            kwargs["headers"] = {**(kwargs.get("headers") or {}), "Cookie": self._cookie}
         attempts = len(self.backoffs) + 1
         for attempt in range(attempts):
             self._wait_turn()

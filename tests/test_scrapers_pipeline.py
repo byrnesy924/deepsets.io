@@ -412,12 +412,41 @@ def test_budget_is_shared_across_platforms_and_the_limit_stops_the_rest(tmp_path
         requests_made = 0
 
     big = CountingQuota(clock, allowance=100)
-    monkeypatch.setattr(cli, "tracklists_client", lambda: big)
-    args = ["run", "--platform", "BoilerRoom", "Mixmag", "--root", str(tmp_path)]
+    monkeypatch.setattr(cli, "tracklists_client", lambda cookie=None: big)
+    args = ["run", "--platform", "BoilerRoom", "Mixmag", "--root", str(tmp_path), "--anonymous"]
     assert cli.main([*args, "--budget", "10"]) == 0
     assert len(big.posts) + len(big.gets) == 10  # 1 + 4 pages each (10 // 2 - 1)
 
     small = CountingQuota(clock, allowance=2)
-    monkeypatch.setattr(cli, "tracklists_client", lambda: small)
+    monkeypatch.setattr(cli, "tracklists_client", lambda cookie=None: small)
     assert cli.main([*args, "--budget", "40"]) == 0
     assert len(small.posts) == 1 and len(small.gets) == 3  # Mixmag never asked
+
+
+def test_a_limit_while_logged_in_says_the_cookie_may_have_expired(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+
+    class LoggedInQuota(QuotaClient):
+        logged_in = True
+
+    client = LoggedInQuota(clock, allowance=1)
+    result = cli.scrape(store, client, PLATFORM, max_fetches=5, now=clock)
+    assert result.committed and "probably expired" in result.limit_reached
+
+
+def test_lambda_reads_the_cookie_from_ssm(monkeypatch):
+    import boto3
+    from moto import mock_aws
+
+    from src.scrapers import aws_lambda
+
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-2")
+    monkeypatch.setenv("COOKIE_PARAMETER", "/deepsets/scraper/1001tracklists-cookie")
+    with mock_aws():
+        assert aws_lambda._cookie() is None  # no parameter yet: anonymous
+        boto3.client("ssm").put_parameter(
+            Name="/deepsets/scraper/1001tracklists-cookie", Value="guid=abc", Type="SecureString"
+        )
+        assert aws_lambda._cookie() == "guid=abc"
+    monkeypatch.delenv("COOKIE_PARAMETER")
+    assert aws_lambda._cookie() is None
