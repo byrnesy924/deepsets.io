@@ -168,7 +168,7 @@ class FetchLogRow:
     set_url: str
     fetched_at: datetime
     http_status: int | None
-    outcome: str  # ok, not_found, blocked, rate_limited, error, disallowed, cache
+    outcome: str  # ok, not_found, blocked, limited, rate_limited, error, disallowed, cache
     html_key: str | None
     payload_sha256: str | None
     bytes: int | None

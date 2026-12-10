@@ -231,17 +231,46 @@ class LimitedClient(FakeClient):
         return FetchResult(url, self.now(), 200, "ok", body=json.dumps(body).encode())
 
 
-def test_access_limit_still_works_through_the_backlog(store):
+def test_access_limit_on_the_listing_stops_before_any_page(store):
+    """Page requests hit the same limit as the listing (2026-12-09 run), so none are made."""
     clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
     assert _scrape_one(store, clock).committed  # 15 listed, 1 fetched, 14 in the backlog
     client = LimitedClient(clock)
     result = cli.scrape(store, client, PLATFORM, max_fetches=2, now=clock)
     assert len(client.posts) == 1  # no retrying against the limit
+    assert not [u for u in client.gets if "/tracklist/" in u]
     assert result.counts["discoveryStopReason"] == "access_limit"
-    assert len([u for u in client.gets if "/tracklist/" in u]) == 2  # backlog sets fetched
-    assert result.committed
-    check = next(c for c in result.quality["checks"] if c["name"] == "discovery_complete")
+    assert result.committed and result.limit_reached.startswith("listing request")
+    assert result.requests == 1
+    check = next(c for c in result.quality["checks"] if c["name"] == "site_limit_reached")
     assert (check["level"], check["passed"]) == ("warning", False)
+
+
+class QuotaClient(FakeClient):
+    """Answers ``allowance`` set pages, then 401 like 1001tracklists (every page is served)."""
+
+    def __init__(self, now, allowance):
+        super().__init__(now)
+        self.allowance = allowance
+
+    def get(self, url):
+        self.gets.append(url)
+        if len(self.gets) > self.allowance:
+            return FetchResult(url, self.now(), 401, "limited", error="HTTP 401")
+        body = _bytes("1001tl_set_1qp11qkk.html.gz")
+        return FetchResult(url, self.now(), 200, "ok", body=body)
+
+
+def test_page_limit_stops_the_run_and_commits_what_was_fetched(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    client = QuotaClient(clock, allowance=3)
+    result = cli.scrape(store, client, PLATFORM, max_fetches=10, now=clock)
+    assert len(client.gets) == 4  # 3 pages, then one 401, then stop
+    assert result.committed and result.counts["fetched"] == 3
+    assert result.limit_reached.startswith("HTTP 401 on page 4 of 10")
+    assert result.requests == 5  # listing + 4 pages
+    rate = next(c for c in result.quality["checks"] if c["name"] == "fetch_success_rate")
+    assert rate["passed"]  # the 401 is the quota answer, not a failed page
 
 
 def test_onclick_link_is_used_when_the_title_link_is_missing():
@@ -347,3 +376,48 @@ def test_lambda_streak_survives_cold_starts_and_failed_runs_raise(store):
     with pytest.raises(aws_lambda.RunNotCommitted, match="run_completed"):
         aws_lambda.commit(state, store=store)
     assert store.committed_runs("1001tracklists", "BoilerRoom") == []
+
+
+def test_lambda_commit_reports_requests_and_the_limit(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    quota = QuotaClient(clock, allowance=2)  # one client: the site counts per visitor
+    state, steps, aws_lambda = _as_state_machine(store, clock, lambda: quota, max_fetches=10)
+    assert steps == 3 and state["limit_reached"].startswith("HTTP 401 on page 3")
+    summary = aws_lambda.commit(state, store=store)  # does not raise: the 2 pages are kept
+    assert summary["committed"] and summary["counts"]["parsed"] == 2
+    assert summary["requests"] == 4 and summary["limitReached"] == state["limit_reached"]
+
+
+def test_recover_commits_the_good_pages_of_an_uncommitted_run(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    state = cli.plan_step(store, FakeClient(clock), PLATFORM, max_fetches=10, now=clock)
+    quota = QuotaClient(clock, allowance=3)
+    while not state.done:
+        state = cli.fetch_step(store, quota, state, now=clock)
+    # Not committed (like the 2026-12-08 run, before a limit stop kept its pages).
+    assert store.committed_runs("1001tracklists", "BoilerRoom") == []
+    quota_gets = len(quota.gets)
+    result = cli.recover(store, PLATFORM, state.run_id, now=clock)
+    assert result.committed and result.counts["parsed"] == 3 and result.counts["fetchFailed"] == 0
+    assert len(quota.gets) == quota_gets  # no requests
+    assert result.run.run_id != state.run_id
+    with pytest.raises(ValueError, match="committed"):
+        cli.recover(store, PLATFORM, result.run.run_id, now=clock)
+
+
+def test_budget_is_shared_across_platforms_and_the_limit_stops_the_rest(tmp_path, monkeypatch):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+
+    class CountingQuota(QuotaClient):
+        requests_made = 0
+
+    big = CountingQuota(clock, allowance=100)
+    monkeypatch.setattr(cli, "tracklists_client", lambda: big)
+    args = ["run", "--platform", "BoilerRoom", "Mixmag", "--root", str(tmp_path)]
+    assert cli.main([*args, "--budget", "10"]) == 0
+    assert len(big.posts) + len(big.gets) == 10  # 1 + 4 pages each (10 // 2 - 1)
+
+    small = CountingQuota(clock, allowance=2)
+    monkeypatch.setattr(cli, "tracklists_client", lambda: small)
+    assert cli.main([*args, "--budget", "40"]) == 0
+    assert len(small.posts) == 1 and len(small.gets) == 3  # Mixmag never asked

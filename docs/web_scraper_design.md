@@ -138,9 +138,9 @@ PLATFORMS = [  # _source(platform, source_id, slug) -> /source/<source_id>/<slug
   - It replaced a page-by-page walk (`count=10`, as the page scrolls), which ran into the
     site's limit for anonymous visitors after a few hundred sets: `{"success": false,
     "message": "You have reached our access limit. Please create an user account to access
-    more data."}`. If that answer ever comes back, discovery records `access_limit` (a
-    `discovery_complete` warning) and the run carries on with the backlog. We don't log in or
-    retry against the limit (open decision 5).
+    more data."}`. If that answer ever comes back, discovery records `access_limit` and the
+    run stops before any page (set pages share the limit: see "The site's access limit" in
+    stage 4). We don't log in or retry against the limit (open decision 5).
   - **Backlog:** every set any committed run discovered but bronze has no parse for is planned
     as `new` in later runs (newest set first), so the fetch cap never loses a set.
   - **Saved index:** `cli.py seed-index` records the sets on a saved listing page
@@ -504,7 +504,7 @@ unchanged re-fetches per run (the recheck plan already uses `tracklist_hash` his
 | 2 | Pure parser | `models.py`, `parse` and `parse_index` for 1001tracklists, fixture tests | done 2026-12-06 |
 | 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run; legacy script not yet deleted) |
 | 3b | Track string processor (step 2) | `track_parser.py` with golden tests; output in `data/processed/` | done 2026-12-06 |
-| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first AWS run (BoilerRoom, 5 pages) committed; schedule off until decision 5 |
+| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first batch hit the site's access limit (2026-12-09); limit handling + daily budget of 40 built 2026-12-10, not applied; schedule off until decision 5 |
 | 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist not ported |
 | 6 | Match sets across sites, supplement 1001tracklists | A set on two sites counts once; ryser.id / Brizm fill gaps in the 1001tracklists record | |
 
@@ -611,56 +611,102 @@ current view and writes `data/processed/tracks_parsed.parquet` (one row per trac
   state between steps is `RunState` (cursor, bot-check/403 streak, aborted, done) plus the
   run's work files `bronze/runs/…/run=<id>/_work/{plan.json, fetch/<n>.json}`.
 - **Why a loop, not a Map of pages:** the crawl delay must hold across Lambdas, and the run must
-  stop after 5 bot-check pages or 403s in a row. A `Wait 10 s` → `fetch` → `Choice` loop does
-  both; a Map can't stop early. Platforms run in a Map with `MaxConcurrency = 1`, so two
-  stations never hit the site at once. A failed platform is recorded and the rest still run;
-  the execution then fails, which fires the alarm.
+  stop early (5 bot-check pages or 403s in a row; the site's access limit). A `Wait 10 s` →
+  `fetch` → `Choice` loop does both; a Map can't stop early. Platforms run one at a time in an
+  outer loop whose workflow variables carry the **request budget** (below) from platform to
+  platform. A failed platform, or the access limit, stops the rest; the execution then fails,
+  which fires the alarm.
 - **Terraform:** `infra/pipeline/scraper.tf` (Terraform: open decision 1 settled by the existing
   stacks). Package uploaded to `s3://<private>/artifacts/scraper-lambda.zip` (63 MB zipped: over
   Lambda's 50 MB direct-upload limit); three arm64 python3.13 Lambdas; a role limited to
   `bronze/*` (+ `s3:ListBucket`, so missing keys read as 404); a STANDARD state machine
-  (JSONata); an EventBridge Scheduler schedule, Monday 03:00 London, **created disabled**
+  (JSONata); an EventBridge Scheduler schedule, daily 03:00 London, **created disabled**
   (`scraper_schedule_enabled`); an alarm on `ExecutionsFailed` to the `deepsets-alerts` topic.
 - **Package:** `uv run python -m src.build_scraper_lambda` → `build/scraper-lambda.zip`: the
   1001tracklists code only, the `scraper` dependency group at the locked versions (pandas 3.1,
   pyarrow 26; `manylinux_2_28` wheels), trimmed to 194 MB unzipped (limit 250), and
   `_build_info.json` with the git commit for the manifests.
-- **Cost:** ~$0.10 per weekly run of 6 × 150 pages (state transitions; Lambda within the free
+- **Cost:** ~$0.10 a month at 40 requests a day (state transitions; Lambda within the free
   tier); Wait states are free.
-- **Limits:** a Standard execution holds 25,000 history events, ~9 per page: keep platforms ×
-  `max_fetches` under ~2,500.
 - **Check (after apply):** one execution by hand with `{"platforms": ["BoilerRoom"],
   "max_fetches": 5}`: 5 pages in `bronze/html/`, a committed run with `quality.json` passing.
   Done 2026-12-08. Then the clean-job check on S3 bronze:
-  `uv run python -m src.check_bronze_clean --s3 <bucket>` (read-only, nothing downloaded).
+  `uv run python -m src.check_bronze_clean --s3 <bucket>` (read-only, nothing downloaded):
+  passed 2026-12-08 apart from the expected `row_count_drop`.
 
-#### Backfill (planned 2026-12-08; starts after 1001tracklists replies)
-No new code: the backfill is extra hand-started executions with a larger `max_fetches`. The
-planner already puts unfetched sets first, newest first, so each batch picks up where the last
-stopped. (The weekly 150 alone would take ~9 weeks for Boiler Room.)
+#### The site's access limit (first backfill batch, 2026-12-08/09)
+The first 700-page batch (run `20261208T230651Z`) ran for 24 h and was not committed: 331 pages
+ok, 369 failed. `src.scrapers.fetch_timeline` showed the pattern: every block of successes is
+46–48 pages (~8.5 min), then HTTP 401 (and later 206) for 2–8 hours, then another ~48.
+1001tracklists gives an anonymous visitor ~48 set pages, then asks it to log in. The client
+treated 401/206 as transient errors (4 tries with 30/60/120 s back-off) that never counted
+towards the stop rule, so it kept asking for a day (~1,400 refused requests).
+
+Fixes (2026-12-10):
+1. **Stop at the first limit answer.** 401, 206 and 429 from 1001tracklists are `limited`:
+   never retried, and the run stops (`RunState.limit_reached`). A listing request that hits
+   the limit stops the run before any page. Only 5xx and network errors are retried. (Opt-in
+   per client, `PoliteClient(limit_statuses=...)`: ryser.id and Brizm keep their back-off.)
+2. **Keep what was fetched.** A limit stop commits the pages before it; the `limited` answer
+   isn't counted as a failed page, and `quality.json` records it (`site_limit_reached`,
+   warning). The state machine still fails the execution (`SiteLimitReached`) as the alert.
+3. **One request budget per execution, shared across platforms** (default 40, listing requests
+   included; `--budget` locally, `"budget"` on AWS). Each platform gets an even share of what's
+   left, minus its listing request; unused shares roll forward. The schedule is daily.
+4. **Recover without requests:** `cli recover --run-id <id>` commits an uncommitted run's `ok`
+   pages as a new run (for the 331 pages of the failed batch).
+
+Whether the allowance resets on a timer or followed the Lambda onto a new IP address is unknown;
+we don't rely on either (getting a fresh allowance from new addresses would be working around
+the limit, which the site's terms rule out). 40 requests a day stays under one allowance.
+
+#### Backfill (replanned 2026-12-10)
+The daily schedule *is* the backfill: the planner puts unfetched sets first, newest first, so
+each day continues where the last stopped.
 
 | | Value | Why |
 |---|---|---|
-| Batch | one platform, `max_fetches` 700 | ~2.3 h at ~12 s/page; commit parses 700 pages in ~1–4 min (0.08 s/page locally, plus S3 reads) against its 600 s timeout; ~6,300 history events (limit 25,000); a failed batch wastes at most 700 requests |
-| Spacing | one batch per night, never two at once | one site, one crawl delay; adjust to what 1001tracklists asks |
-| Order | BoilerRoom, then Mixmag, HOR, ADE, TheLotRadio, KioskRadio | Boiler Room replaces the legacy silver input; the next three are the ones ryser.id also covers (stage 6) |
-| Size (dry run 2026-12-08) | ~5,550 pages: BoilerRoom 1,475 to fetch (1,492 listed), Mixmag 482, HOR 452, ADE 2,785, TheLotRadio 317, KioskRadio 39 | ~18.5 h of fetching in ~8 nights: BoilerRoom 700, 700, then the rest of BoilerRoom + TheLotRadio + KioskRadio; Mixmag + HOR; ADE 4 × 700 last |
-| Cost | under $0.20 per 1,000 pages | ~5 state transitions per page ($0.025 per 1,000); Lambda within the free tier; S3 puts negligible |
+| Size (dry run 2026-12-08) | ~5,550 pages: BoilerRoom 1,475 to fetch (1,492 listed; 331 recoverable), Mixmag 482, HOR 452, ADE 2,785, TheLotRadio 317, KioskRadio 39 | |
+| Rate | 40 requests a day (~34 pages with 6 listings; 39 with one platform) | under the ~48-page anonymous allowance |
+| Time | Boiler Room ~4 weeks (with only `BoilerRoom` in `scraper_platforms`); everything ~4–5 months | unless 1001tracklists allows more (below) |
+| Order | BoilerRoom alone first, then all platforms | Boiler Room replaces the legacy silver input |
+| Cost | ~$0.10 a month | |
 
 Steps:
-1. **Once: copy the local 1001tracklists bronze to S3**, so the AWS planner doesn't fetch the
-   ~35 locally fetched sets again. Keys are immutable and run ids unique, so nothing is
-   overwritten (`aws s3 sync` without `--delete`).
-2. **Size it:** `uv run python -m src.scrapers.cli run --platform all --dry-run` (one listing
-   request per station, nothing written) prints how many sets each station would fetch.
-3. **Each batch:** start an execution with `{"platforms": ["<platform>"], "max_fetches": 700}`;
-   when it succeeds, run `check_bronze_clean --s3 <bucket> --platform <platform>`.
-4. **Stop rules:** an aborted run (5 bot-check pages or 403s in a row) or a 429 pattern stops
-   the backfill until we've heard from the site; a failed quality check is fixed before the
-   next batch.
-5. **Done when** a dry run shows no new sets for any station. Then enable the weekly schedule,
-   and write silver from S3 bronze (`src.main --raw-source bronze` reads local bronze today:
-   sync `bronze/` down or add an `--s3` option first).
+1. **Once:** recover the failed batch's 331 pages (`cli recover --s3 <bucket>`), and copy the
+   local 1001tracklists bronze to S3 (`aws s3 sync`, no `--delete`), so neither is fetched again.
+2. **Enable the schedule** with `scraper_platforms = ["BoilerRoom"]`; once Boiler Room has no
+   new sets, set the full list.
+3. **Now and then:** `check_bronze_clean --s3 <bucket>`; any `SiteLimitReached` alert means the
+   allowance is smaller than we think: lower `scraper_budget`.
+4. **Done when** a dry run shows no new sets for any station. Then write silver from S3 bronze
+   (`src.main --raw-source bronze` reads local bronze today: sync `bronze/` down or add an
+   `--s3` option first).
+
+#### Logging in with an account (considered 2026-12-10; not built)
+The 401 says "log in to see more", so an account's session cookie would likely lift the limit.
+Only with 1001tracklists' written OK: their terms (§4) rule out automated requests, and logging
+in to get past a limit we were shown is circumventing it unless they agree. If they agree:
+- **A dedicated account** for the scraper, named for the project, not a personal one; the honest
+  User-Agent stays. Budget and crawl delay set to whatever they allow, not "as fast as possible".
+- **The cookie, not the password:** log in by hand in a browser, copy the session cookie. No
+  automated log-in (storing a password, posting the log-in form): more fragile, and more than
+  they agreed to.
+- **Storage:** an SSM Parameter Store `SecureString` (`/deepsets/scraper/1001tracklists-cookie`;
+  free, encrypted with the AWS-managed key) read by the fetch and plan Lambdas
+  (`ssm:GetParameter` on that one parameter). Terraform creates it with a placeholder and
+  `ignore_changes = [value]`, so the real value never reaches the state file or the repo; it's
+  set by hand with `aws ssm put-parameter --overwrite` (in PowerShell 5.1, set `$OutputEncoding`
+  first if piping, or the value gets a BOM). Locally: `TRACKLISTS_COOKIE` in the gitignored
+  `.env`.
+- **Client:** `PoliteClient` gets an optional cookie, set on the session for
+  `www.1001tracklists.com` only; never logged (the logs show URLs and statuses only).
+- **Expiry:** session cookies expire. A 401 while sending a cookie means "logged out" rather
+  than "limit": the run stops the same way, and the alert says the cookie needs renewing.
+- **Bronze:** logged-in pages carry the account name (and maybe tokens) in the page header. The
+  bucket is private and the parser ignores the header, but such pages are never used as test
+  fixtures without scrubbing.
+- **Cost:** none (standard SSM parameters are free).
 
 ### Stage 5: more platforms and sites
 - Add the next station's config entry; check its parse warnings on a sample before the full run.
@@ -849,7 +895,9 @@ Two steps, not just de-duplication:
    silver layout in `backend_deisgn.md`. Loading it into Postgres bronze tables is only worth it
    when something needs SQL over it at request time; Athena or DuckDB can query the parquet
    until then.
-5. **Site permission:** whether to contact 1001tracklists before scheduled scraping.
+5. **Site permission:** contact 1001tracklists before scheduled scraping; ask about the
+   ~48-page anonymous allowance: a higher allowance, logging in with a project account (design
+   in stage 4, "Logging in with an account"), or a data export.
 6. **ryser.id attribution in the published graph:** how the front end credits ryser.id and
    links its set/track pages (a graph contract change: `src/export_web_graph.py`,
    `web/src/datasource/contract.ts`, the front-end doc), and whether to email hello@ryser.id
@@ -868,5 +916,6 @@ Two steps, not just de-duplication:
 | 2026-12-06 | Brizm added as a supplementary site (polite HTML scraper; no tracklist API) for Boiler Room, Mixmag and Awakenings. BPM/key kept in the raw HTML only. No set date on Brizm: `set_date` null, and the data is not used downstream until a set date join (YouTube video id first) exists. |
 | 2026-12-08 | 1001tracklists platforms added: Mixmag (Lab), HÖR, ADE, The Lot Radio, Kiosk Radio. Config entries only (one listing request per source id); names match ryser.id's so stage 6 can match across sites. A set listed by two sources is kept under both platforms and de-duplicated on read. |
 | 2026-12-08 | Stage 4 runtime: Lambda + Step Functions (chosen over a scheduled GitHub Actions job and Fargate). A Wait → fetch → Choice loop per platform paces the requests and stops early; platforms run one at a time. Built and testable now, schedule created disabled until 1001tracklists has been asked (open decision 5). |
+| 2026-12-10 | 1001tracklists allows an anonymous visitor ~48 set pages, then 401/206 for hours. The scraper stops at the first limit answer (401/206/429, no retries), commits what it fetched, and works within one request budget per execution shared across platforms (40, daily schedule). Backfill = the daily schedule (~4–5 months) unless the site allows more. Logging in with an account only with the site's written OK (cookie in SSM, never the password). |
 | 2026-12-07 | Set date join built (`src/set_dates/`, one script for Brizm and ryser.id): video id, then DJ + tracks / tracks only, then YouTube upload date (API client ready, no key yet); DJ-only matches give a `candidate_date`, never a `set_date`. First Brizm Boiler Room load: 310 sets, 94 dated. |
 | 2026-12-07 | ryser.id kept out of silver until its sets are matched to 1001tracklists dates (`Date` stays null in bronze); silver's not-null and track-key rules unchanged. Within-site duplicates (one set under two platforms, e.g. ADE and Awakenings) are removed by the bronze reader. |
