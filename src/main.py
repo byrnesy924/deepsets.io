@@ -1,7 +1,7 @@
 """Analytics pipeline: raw tracklists -> clean -> genres -> graph -> Graphistry.
 
-Scraping is NOT run here. The scrapers in ``src/data_crawlers`` are separate jobs (later, scheduled
-AWS jobs) that publish raw set lists; this pipeline only reads them via ``load_raw_tracklists``.
+Scraping is NOT run here. The scrapers in ``src/scrapers`` are separate jobs (scheduled on
+AWS) that publish raw set lists; this pipeline only reads them via ``load_raw_tracklists``.
 
     uv run python -m src.main                                  # local data/raw/ file
     uv run python -m src.main --raw-source s3://bucket/key.csv # any pandas-readable URI

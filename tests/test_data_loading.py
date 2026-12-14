@@ -31,5 +31,5 @@ def test_loads_parquet_from_string_uri(tmp_path, raw_df):
 
 
 def test_missing_local_file_points_to_scraper(tmp_path):
-    with pytest.raises(FileNotFoundError, match="Run the scraper first"):
+    with pytest.raises(FileNotFoundError, match=r"src.scrapers.cli run"):
         load_raw_tracklists(tmp_path / "missing.csv")

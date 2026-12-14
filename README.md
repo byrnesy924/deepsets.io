@@ -39,8 +39,7 @@ Given this was a relatively quick-and-dirty analysis mostly done for my interest
 I initially took a scripting approach, with the scripts operating in order. The scripts live in [src/](src/), and [src/main.py](src/main.py) wraps them and runs them together (see [Running Locally](#running-locally)). File paths are centralised in [src/utils/data_loading.py](src/utils/data_loading.py): raw inputs in `data/raw/` (read-only), derived outputs in `data/processed/`. Tests are in [tests/](tests/).
 
 #### 1. Scrape Tracklist data from 1001 tracklist
-The file [src/data_crawlers/scrape_live_1001tracklist_data.py](src/data_crawlers/scrape_live_1001tracklist_data.py) extracts the data from 1001 Tracklists.
-To do so, I found an index page for Boiler Room sets on 1001 Tracklist. The function `get_urls_for_boiler_rooms` extacts each of these sets and their URL. The object `OneThousandOneTrackListPage` and its methods contain the behaviour for extracting the traclist.
+The scraper in [src/scrapers/](src/scrapers/) extracts the data from 1001 Tracklists: it reads the Boiler Room listing, fetches each set page politely (robots.txt, a crawl delay, a daily request budget) and stores the pages and parsed tables as bronze, locally or in S3 on a daily AWS schedule. Design: [docs/web_scraper_design.md](docs/web_scraper_design.md). (The original script, `src/data_crawlers/scrape_live_1001tracklist_data.py`, was deleted on 2026-12-14.)
 
 #### 2. Clean Data and perform Fuzzy Mutching
 The [clean data script](src/clean_br_data.py) performs a few functions:
