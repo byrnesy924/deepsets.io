@@ -65,7 +65,7 @@ adapter interface works for a site other than 1001tracklists.
 - Fetching and parsing happen in one step, so a parser fix means scraping everything again.
 
 ### Site terms
-1001tracklists actively blocks automated access, and Lambda requests come from AWS data-centre
+1001tracklists actively blocks automated access despite their terms and conditions not preventing scraping or data usage, and Lambda requests come from AWS data-centre
 IP addresses, which sites block more readily. Before scaling up, check each site's terms and
 `robots.txt`, and ask for access where it is needed. The design is slow and polite by default.
 Rotating proxies or browser fingerprints to get around blocks is out of scope.
@@ -504,7 +504,7 @@ unchanged re-fetches per run (the recheck plan already uses `tracklist_hash` his
 | 2 | Pure parser | `models.py`, `parse` and `parse_index` for 1001tracklists, fixture tests | done 2026-12-06 |
 | 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run; legacy script not yet deleted) |
 | 3b | Track string processor (step 2) | `track_parser.py` with golden tests; output in `data/processed/` | done 2026-12-06 |
-| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first batch hit the site's access limit (2026-12-09); limit handling + daily budget (100) built 2026-12-10, not applied; schedule off until decision 5 |
+| 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first batch hit the site's access limit (2026-12-09); limit handling, daily budget (100) and account cookie applied 2026-12-10 (51 pages logged in); daily schedule on 2026-12-14, BoilerRoom only |
 | 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist not ported |
 | 6 | Match sets across sites, supplement 1001tracklists | A set on two sites counts once; ryser.id / Brizm fill gaps in the 1001tracklists record | |
 
@@ -684,10 +684,10 @@ Steps:
    run stopped after one refused request. Lower `scraper_budget` to 40 to stay under the limit
    (and quiet the alert).
 4. **Done when** a dry run shows no new sets for any station. Then write silver from S3 bronze
-   (`src.main --raw-source bronze` reads local bronze today: sync `bronze/` down or add an
-   `--s3` option first).
+   (`src.main --raw-source bronze --s3 <bucket> --write-silver`, after
+   `check_bronze_clean --s3 <bucket>` passes; `--s3` added 2026-12-14).
 
-#### Logging in with an account (1001tracklists agreed 2026-12-10; built, not applied)
+#### Logging in with an account (1001tracklists agreed 2026-12-10; applied 2026-12-10)
 The 401 says "log in to see more", so an account's session cookie should lift the limit.
 Only with 1001tracklists' OK (their terms, §4, rule out automated requests, and logging in to
 get past a limit we were shown is circumventing it unless they agree): they agreed on
@@ -903,9 +903,9 @@ Two steps, not just de-duplication:
    silver layout in `backend_deisgn.md`. Loading it into Postgres bronze tables is only worth it
    when something needs SQL over it at request time; Athena or DuckDB can query the parquet
    until then.
-5. **Site permission:** contact 1001tracklists before scheduled scraping; ask about the
-   ~48-page anonymous allowance: a higher allowance, logging in with a project account (design
-   in stage 4, "Logging in with an account"), or a data export.
+5. ~~**Site permission:**~~ Settled 2026-12-10: Logged in, the allowance is still
+   ~50 pages a day (run 20261210T174638Z: 51 pages, then 206); a higher allowance or a data
+   export could still be asked for.
 6. **ryser.id attribution in the published graph:** how the front end credits ryser.id and
    links its set/track pages (a graph contract change: `src/export_web_graph.py`,
    `web/src/datasource/contract.ts`, the front-end doc), and whether to email hello@ryser.id
