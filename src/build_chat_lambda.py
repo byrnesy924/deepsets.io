@@ -27,7 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build" / "chat-lambda.zip"
 PYTHON_VERSION = "3.13"  # must match the Lambda runtime in infra/chat (python3.13)
-PLATFORM = "aarch64-manylinux2014"  # must match architectures = ["arm64"]
+# Must match architectures = ["arm64"]. glibc 2.28: the python3.13 runtime is Amazon Linux 2023
+# (glibc 2.34), and pyarrow ships no older (manylinux2014) arm64 wheels.
+PLATFORM = "aarch64-manylinux_2_28"
 CODE = ["src/chat/*.py", "src/graph_contract.py", "src/storage.py"]
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)  # the earliest a zip can store
 

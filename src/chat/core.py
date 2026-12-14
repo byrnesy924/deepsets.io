@@ -57,5 +57,6 @@ class ChatCore(Protocol):
         self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
     ) -> AsyncIterator[CoreEvent]:
         """An async generator of events for one turn. ``sets`` (the sets and their tracklists)
-        is None when bronze isn't configured or couldn't be read: answer from the graph alone."""
+        is None when the sets file isn't configured or couldn't be read: answer from the graph
+        alone."""
         ...

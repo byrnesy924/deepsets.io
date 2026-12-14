@@ -182,22 +182,23 @@ def origin_secret_from_env() -> str:
 
 
 def set_lists_from_env() -> SetListsLoader | None:
-    """Bronze from the private bucket CHAT_BRONZE_BUCKET (Lambda), or the folder CHAT_BRONZE_DIR
-    holding ``bronze/`` (local, e.g. data/raw). Neither: None (graph-only answers)."""
+    """The gold file (src/export_chat_sets.py) from the private bucket CHAT_SETS_BUCKET (Lambda),
+    or the folder CHAT_SETS_DIR holding ``gold/`` (local, e.g. data/processed). Neither: None
+    (graph-only answers)."""
     from src.storage import LocalStorage, S3Storage  # boto3: the Lambda runtime provides it
 
-    if bucket := os.environ.get("CHAT_BRONZE_BUCKET"):
+    if bucket := os.environ.get("CHAT_SETS_BUCKET"):
         return SetListsLoader(S3Storage(bucket))
-    if folder := os.environ.get("CHAT_BRONZE_DIR"):
+    if folder := os.environ.get("CHAT_SETS_DIR"):
         return SetListsLoader(LocalStorage(Path(folder)))
-    log.warning("CHAT_BRONZE_BUCKET / CHAT_BRONZE_DIR not set: no sets or tracklists")
+    log.warning("CHAT_SETS_BUCKET / CHAT_SETS_DIR not set: no sets or tracklists")
     return None
 
 
 def create_default_app() -> FastAPI:
     """The app as deployed, configured by environment variables: CHAT_ORIGIN_SECRET or
     CHAT_ORIGIN_SECRET_PARAM (one is required), CHAT_TABLE (unset: no limits, local development
-    only), CHAT_GRAPH_BASE_URL, CHAT_BRONZE_BUCKET or CHAT_BRONZE_DIR, CHAT_CORE, and the limits
+    only), CHAT_GRAPH_BASE_URL, CHAT_SETS_BUCKET or CHAT_SETS_DIR, CHAT_CORE, and the limits
     in src/chat/limits.py."""
     logging.basicConfig(level=logging.INFO)
     table = os.environ.get("CHAT_TABLE")
