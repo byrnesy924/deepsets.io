@@ -1,0 +1,41 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python Debugger: Current File with packages",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+            "cwd": "${workspaceFolder}",
+            "env": {"PYTHONPATH": "${workspaceFolder}"},
+            "justMyCode": false
+        },
+        {
+            // The chat API on :8000 with breakpoints (one process: no auto-reload; restart with
+            // Ctrl+Shift+F5 after an edit). Talk to it with "Chat: ask" or the web dev server.
+            "name": "Chat API (local, debug)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.chat_local",
+            "args": ["serve", "--no-reload"],
+            "console": "integratedTerminal",
+            "cwd": "${workspaceFolder}",
+            "env": {"PYTHONPATH": "${workspaceFolder}"},
+            "justMyCode": true
+        },
+        {
+            "name": "Chat: ask (conversation)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.chat_local",
+            "args": ["ask"],
+            "console": "integratedTerminal",
+            "cwd": "${workspaceFolder}",
+            "env": {"PYTHONPATH": "${workspaceFolder}"}
+        }
+    ]
+}

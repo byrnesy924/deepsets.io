@@ -8,13 +8,10 @@ Only the site's Cloudflare Worker may call it: the Worker adds the shared secret
 (secret, size, shape) run before the stream starts, so they come back as an HTTP status with
 `{"error": {code, message}}` (contract 6.4).
 
-Local run (a graph from the live site, the dummy core, secret "dev"):
+Local run: ``src/chat_local.py`` (this app with the Lambda's settings pointed at local data):
 
-    $env:CHAT_ORIGIN_SECRET = "dev"
-    uv run uvicorn src.chat.app:create_default_app --factory --port 8000
-    # in a second terminal: a one-question turn (body in tests/fixtures/chat_request.json)
-    curl.exe -N -H "X-Origin-Secret: dev" -H "Content-Type: application/json" `
-      --data "@tests/fixtures/chat_request.json" http://localhost:8000/api/v1/chat
+    uv run python -m src.chat_local serve
+    uv run python -m src.chat_local ask "Who is Ben UFO linked to?"   # second terminal
 """
 
 import asyncio

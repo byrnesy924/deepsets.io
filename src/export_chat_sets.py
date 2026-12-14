@@ -1,7 +1,10 @@
 """Gold for the chat: every set and its tracklist, as one gzipped JSON file.
 
-    uv run python -m src.export_chat_sets                      # latest silver -> data/processed
+    uv run python -m src.export_chat_sets                      # latest silver -> local mirror
     uv run python -m src.export_chat_sets --bucket <private>   # ... -> the private S3 bucket
+
+The local mirror of the private bucket is ``data/processed/publish/private/`` (as
+``publish_graph --target local``); ``src/chat_local.py`` serves the chat from it.
     uv run python -m src.export_chat_sets --silver-run <runId> # the run behind a given graph
 
 Built from the same silver run as the web graph (``src/export_web_graph.py``), row for row as
@@ -131,13 +134,14 @@ def publish(payload: dict, target: Storage) -> tuple[str, bool]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--silver-run", help="silver run to read (default: the latest)")
-    parser.add_argument("--bucket", help="write to this S3 bucket (default: data/processed)")
+    parser.add_argument("--bucket", help="write to this S3 bucket (default: the local mirror)")
     args = parser.parse_args(argv)
     run = get_silver_run(args.silver_run) if args.silver_run else latest_silver_run()
     if run is None:
         parser.error("no silver runs yet: run `uv run python -m src.main` first")
     payload = build_payload(pd.read_parquet(run.data_path), run.run_id)
-    target = S3Storage(args.bucket) if args.bucket else LocalStorage(PATHS.processed.dir)
+    local = PATHS.processed.dir / "publish" / "private"  # as publish_graph --target local
+    target = S3Storage(args.bucket) if args.bucket else LocalStorage(local)
     tracks = sum(len(s["tracks"]) for s in payload["sets"])
     version, written = publish(payload, target)
     state = "written" if written else "unchanged"
