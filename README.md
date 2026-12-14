@@ -102,7 +102,6 @@ Items 13-19 come from a back end code review of `src/` (2026-11-30). Behaviour w
     - Handle non-200 responses and failed 429 retries instead of silently producing no tracks; cache successful retries; do not cache captcha pages.
     - Remove the `status_code = -1` override, which forces the old saved index so new sets are never found.
     - Stop sets with identical titles sharing one cache file (relates to item 6).
-    - In the livetracklist scraper, tighten the URL regex (it matches any URL containing `room`) and check response status.
     - Tighten the row-count quality gate: only a drop of more than 50% blocks a run, so a large partial scrape failure can be published.
 16. **Fix export and publishing**
     - Stop rounding drift changing `graphVersion` on unchanged data, which defeats the "identical data, skip publish" check ([src/web_layout.py](src/web_layout.py)).

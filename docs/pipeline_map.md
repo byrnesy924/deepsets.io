@@ -581,7 +581,7 @@ per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lamb
   `site=brizm`); private, not yet used by silver.
 - **Legacy (still the silver input until the backfill):**
   `data/raw/1001_tracklist_set_lists.csv`, `1001_tracklist_htmls/` (the script that wrote them
-  was deleted 2026-12-14; `src/data_crawlers/` keeps only the livetracklist scraper).
+  was deleted 2026-12-14, with the rest of `src/data_crawlers/`).
 
 **Rules:** immutable (pages are never overwritten), never enriched (no genres, no communities).
 
