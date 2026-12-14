@@ -11,8 +11,10 @@ The state machine waits between ``fetch`` calls (the crawl delay); the client's 
 second guard when a warm Lambda is reused. Bronze lives in the private bucket named by
 ``BRONZE_BUCKET``; credentials come from the Lambda's role. The account cookie comes from the
 SSM SecureString named by ``COOKIE_PARAMETER`` (created by hand, not by Terraform, so the value
-never reaches the state file); without it the client is anonymous. Read once per cold start:
-a renewed cookie is picked up as Lambdas are replaced (or right away after a deploy).
+never reaches the state file); without it the client is anonymous. A logged-in client is kept
+while the Lambda stays warm; an anonymous one looks for the parameter again on every call, so a
+parameter created after a cold start is used straight away. (A renewed cookie is picked up as
+Lambdas are replaced, or right away after a deploy.)
 """
 
 from __future__ import annotations
@@ -56,9 +58,11 @@ def _cookie() -> str | None:
 
 def _get_client() -> PoliteClient:
     global _client
-    if _client is None:
-        _client = cli.tracklists_client(_cookie())
-        logging.info("1001tracklists client: %s", "logged in" if _client.logged_in else "anonymous")
+    if _client is None or not _client.logged_in:
+        cookie = _cookie()
+        if _client is None or cookie:
+            _client = cli.tracklists_client(cookie)
+    logging.info("1001tracklists client: %s", "logged in" if _client.logged_in else "anonymous")
     return _client
 
 

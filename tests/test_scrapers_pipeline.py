@@ -450,3 +450,22 @@ def test_lambda_reads_the_cookie_from_ssm(monkeypatch):
         assert aws_lambda._cookie() == "guid=abc"
     monkeypatch.delenv("COOKIE_PARAMETER")
     assert aws_lambda._cookie() is None
+
+
+def test_a_warm_anonymous_lambda_picks_up_a_cookie_created_later(monkeypatch):
+    import boto3
+    from moto import mock_aws
+
+    from src.scrapers import aws_lambda
+
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-2")
+    monkeypatch.setenv("COOKIE_PARAMETER", "/deepsets/scraper/1001tracklists-cookie")
+    monkeypatch.setattr(aws_lambda, "_client", None)
+    with mock_aws():
+        first = aws_lambda._get_client()
+        assert not first.logged_in and aws_lambda._get_client() is first  # still no parameter
+        boto3.client("ssm").put_parameter(
+            Name="/deepsets/scraper/1001tracklists-cookie", Value="guid=abc", Type="SecureString"
+        )
+        second = aws_lambda._get_client()
+        assert second.logged_in and aws_lambda._get_client() is second  # kept once logged in

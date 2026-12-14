@@ -58,9 +58,8 @@ uv run python -m src.scrapers.fetch_timeline --s3 $bucket --run-id <runId> --pla
 ```
 Watch it in the Step Functions console (each step's input and output) or
 `aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The daily schedule
-(`deepsets-scraper-daily`, 03:00 London, budget 100) is created **disabled**: turn it on with
-`scraper_schedule_enabled = true` once 1001tracklists has been asked (scraper design, open
-decision 5). A failed execution emails `deepsets-alerts`.
+(`deepsets-scraper-daily`, 03:00 London, budget 100) is **on** since 2026-12-14
+(`scraper_schedule_enabled`, default `true`; set `false` to pause). A failed execution emails `deepsets-alerts`.
 
 **The account cookie** (1001tracklists agreed, 2026-12-10). Copy the whole `Cookie` request
 header of a tracklist page while logged in (Edge F12 → Network → the page's *document* request →
@@ -86,8 +85,9 @@ uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <runId>
 ```
 
 **Backfill** (plan in the scraper design, stage 4 "Backfill"): the daily schedule *is* the
-backfill, up to 100 requests a day (~48 pages anonymously). To give Boiler Room the whole budget first, set
-`scraper_platforms = ["BoilerRoom"]` (plan, apply), and the full list once it's done.
+backfill, up to 100 requests a day (~50 pages before the site's limit, logged in or not).
+`scraper_platforms` is `["BoilerRoom"]` until its backfill is done; then add the others (the
+list is in the variable's comment) and plan/apply.
 ```powershell
 $bucket = terraform -chdir=infra/pipeline output -raw private_bucket
 # once: local 1001tracklists bronze -> S3 (immutable keys; no --delete)

@@ -85,7 +85,8 @@ def local_cookie() -> str | None:
 
 
 def _limit_note(client) -> str:
-    return EXPIRED_HINT if getattr(client, "logged_in", False) else ""
+    """Say whether the account cookie was sent, so the alert says what to do."""
+    return EXPIRED_HINT if getattr(client, "logged_in", False) else "; sent anonymously (no cookie)"
 
 
 def platform_cap(budget_left: int, platforms_left: int) -> int:

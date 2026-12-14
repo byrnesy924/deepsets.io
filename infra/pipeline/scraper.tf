@@ -1,7 +1,7 @@
 # The scraper (docs/web_scraper_design.md, stage 4): Step Functions runs the same three steps as
 # a local `uv run python -m src.scrapers.cli run`, writing bronze to the private bucket.
 #
-#   EventBridge Scheduler (daily, created DISABLED) ──► state machine deepsets-scraper
+#   EventBridge Scheduler (daily, 03:00 London)──► state machine deepsets-scraper
 #     platforms ONE AT A TIME, within ONE request budget (default 100) shared across them:
 #       plan   Lambda: list the platform's sets, choose its share of pages (bronze/runs/…/_work)
 #       loop:  Wait 10 s ──► fetch Lambda (one page ──► bronze/html)  until done, refused or
@@ -33,7 +33,9 @@ variable "scraper_package" {
 variable "scraper_platforms" {
   description = "Platforms the schedule scrapes, in order (names from src/scrapers/platforms.py)."
   type        = list(string)
-  default     = ["BoilerRoom", "Mixmag", "HOR", "ADE", "TheLotRadio", "KioskRadio"]
+  # BoilerRoom only until its backfill is done (~50 pages a day); then add, in order:
+  # "Mixmag", "HOR", "ADE", "TheLotRadio", "KioskRadio".
+  default = ["BoilerRoom"]
 }
 
 variable "scraper_budget" {
@@ -43,9 +45,9 @@ variable "scraper_budget" {
 }
 
 variable "scraper_schedule_enabled" {
-  description = "Run daily. Off until 1001tracklists has been asked (scraper design, open decision 5)."
+  description = "Run daily. On since 2026-12-14 (1001tracklists agreed; scraper design, open decision 5)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 locals {
@@ -357,7 +359,7 @@ resource "aws_sfn_state_machine" "scraper" {
   depends_on = [aws_iam_role_policy.scraper_sfn]
 }
 
-# --- Daily schedule (created disabled) -----------------------------------------------------------
+# --- Daily schedule (on: scraper_schedule_enabled) ---------------------------------------------
 
 data "aws_iam_policy_document" "scraper_scheduler_assume" {
   statement {
