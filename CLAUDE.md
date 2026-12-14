@@ -6,7 +6,7 @@
 - Lint: `uv run ruff check --fix <files> && uv run ruff format <files>` (changed files only)
 
 ## Layout
-- Legacy pipeline: scripts in `src/` (data_crawlers/scrape → clean_br_data → genre_download_script → network_analytics), run by `src/main.py`. Don't refactor unless asked.
+- Legacy pipeline: scripts in `src/` (scrapers → clean_br_data → genre_download_script → network_analytics), run by `src/main.py`. Don't refactor unless asked.
 - Paths: `src/utils/data_loading.py` (`PATHS`). Hand-maintained inputs: `src/resources/`.
 - New code goes in `src/`, tests in `tests/`. Notebooks only call `src/`.
 - Schema: docs/graph_schema.md, docs/data_dictionary.md (read only when relevant).

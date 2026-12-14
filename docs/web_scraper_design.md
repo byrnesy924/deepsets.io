@@ -176,7 +176,8 @@ PLATFORMS = [  # _source(platform, source_id, slug) -> /source/<source_id>/<slug
 | `src/scrapers/cli.py` | Runs the same steps locally: `uv run python -m src.scrapers.cli --platform BoilerRoom [--mode incremental\|full\|reparse] [--max-fetches N] [--dry-run]` |
 | `tests/test_scrapers_*.py`, `tests/fixtures/scrapers/` | Parser tests on two or three saved pages, store tests on a temp folder, handler tests with `moto` |
 
-The legacy scripts in `src/data_crawlers/` stay until stage 4 replaces them, then they are deleted.
+The legacy 1001tracklists script was deleted on 2026-12-14; the livetracklist script in
+`src/data_crawlers/` stays until stage 5 replaces it.
 
 ### Step Functions flow
 
@@ -506,7 +507,7 @@ manifests, and the `sets` tables the plan step reads anyway); added 2026-12-14.
 |---|---|---|---|
 | 1 | ~~Make the current scraper safe~~ | Replaced (2026-12-06): the scraper is rebuilt in `src/scrapers/` instead; the legacy script and its committed cookie are deleted at the end of stage 3 | |
 | 2 | Pure parser | `models.py`, `parse` and `parse_index` for 1001tracklists, fixture tests | done 2026-12-06 |
-| 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run; legacy script not yet deleted) |
+| 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run); legacy script deleted 2026-12-14 |
 | 3b | Track string processor (step 2) | `track_parser.py` with golden tests; output in `data/processed/` | done 2026-12-06 |
 | 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first batch hit the site's access limit (2026-12-09); limit handling, daily budget (100) and account cookie applied 2026-12-10 (51 pages logged in); daily schedule on 2026-12-14, BoilerRoom only |
 | 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist not ported |
