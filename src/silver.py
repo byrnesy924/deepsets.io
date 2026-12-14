@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.silver_quality import QualityError, check_quality, has_critical_failure
@@ -51,8 +52,26 @@ def content_sha256(df: pd.DataFrame) -> str:
     h = hashlib.sha256()
     h.update(json.dumps([str(c) for c in df.columns]).encode("utf-8"))
     h.update(json.dumps([str(t) for t in df.dtypes]).encode("utf-8"))
-    h.update(pd.util.hash_pandas_object(df, index=False).to_numpy().tobytes())
+    h.update(pd.util.hash_pandas_object(_hashable(df), index=False).to_numpy().tobytes())
     return h.hexdigest()
+
+
+def _hashable(df: pd.DataFrame) -> pd.DataFrame:
+    """Object columns holding lists/arrays/dicts (e.g. parquet list columns) can't be hashed by
+    pandas; swap them for a stable JSON string. Other columns are left untouched."""
+
+    def _norm(v):
+        if isinstance(v, np.ndarray):
+            return v.tolist()
+        return v
+
+    out = df
+    for col in df.columns[[dt == "object" for dt in df.dtypes.astype(str)]]:
+        if df[col].map(lambda v: isinstance(v, (np.ndarray, list, dict, set))).any():
+            if out is df:
+                out = df.copy()
+            out[col] = df[col].map(lambda v: json.dumps(_norm(v), default=str, sort_keys=True))
+    return out
 
 
 def file_sha256(path: Path) -> str:
