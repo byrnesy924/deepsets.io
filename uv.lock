@@ -92,6 +92,12 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+scraper = [
+    { name = "beautifulsoup4" },
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "requests" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -120,6 +126,12 @@ dev = [
     { name = "moto", extras = ["dynamodb", "s3"], specifier = ">=5.2.6" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+]
+scraper = [
+    { name = "beautifulsoup4", specifier = ">=4.15.0" },
+    { name = "pandas", specifier = ">=3.1.1" },
+    { name = "pyarrow", specifier = ">=26.0.1" },
+    { name = "requests", specifier = ">=2.34.2" },
 ]
 
 [[package]]

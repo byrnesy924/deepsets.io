@@ -20,6 +20,17 @@ ROW_CHANGE_WARN = 0.20
 ARTIST0_NULL_CRITICAL = 0.01  # today 0.2%
 TRACKNAME_NULL_WARN = 0.05  # today 2.6% (unidentified "ID" tracks are normal)
 MAX_LISTED = 5  # duplicate sets listed in the detail
+# Bronze input marks unreleased tracks ("ID - ID", "Artist - ID") in id_status. Those rows are
+# kept in silver (a track was played but not identified; shown as "ID - ID", never a node), so
+# their missing artist / title doesn't count against the null-rate checks.
+UNIDENTIFIED_STATUSES = ("full_id", "partial_id")
+
+
+def _unidentified(df: pd.DataFrame) -> pd.Series:
+    """Rows the scraper marked as unreleased IDs (all False for the legacy CSV input)."""
+    if "id_status" not in df.columns:
+        return pd.Series(False, index=df.index)
+    return df["id_status"].isin(UNIDENTIFIED_STATUSES)
 
 
 class QualityError(Exception):
@@ -86,7 +97,10 @@ def check_quality(df: pd.DataFrame, previous_rows: int | None = None) -> list[di
     bad_numbers = int((number.isna() | (number < 1)).sum())
     results.append(_result("number_positive", "critical", bad_numbers == 0, bad_numbers, 0))
 
-    artist0_null = round(float(df["Artist0"].isna().mean()), 4)
+    # Null rates count only unexplained gaps: rows marked as unreleased IDs are expected.
+    is_id = _unidentified(df)
+    id_detail = f"{int(is_id.sum())} unreleased-ID rows not counted" if is_id.any() else None
+    artist0_null = round(float((df["Artist0"].isna() & ~is_id).mean()), 4)
     results.append(
         _result(
             "null_rate:Artist0",
@@ -94,9 +108,10 @@ def check_quality(df: pd.DataFrame, previous_rows: int | None = None) -> list[di
             artist0_null <= ARTIST0_NULL_CRITICAL,
             artist0_null,
             ARTIST0_NULL_CRITICAL,
+            id_detail,
         )
     )
-    track_null = round(float(df["TrackName"].isna().mean()), 4)
+    track_null = round(float((df["TrackName"].isna() & ~is_id).mean()), 4)
     results.append(
         _result(
             "null_rate:TrackName",
@@ -104,6 +119,7 @@ def check_quality(df: pd.DataFrame, previous_rows: int | None = None) -> list[di
             track_null <= TRACKNAME_NULL_WARN,
             track_null,
             TRACKNAME_NULL_WARN,
+            id_detail,
         )
     )
 

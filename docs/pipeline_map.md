@@ -9,6 +9,7 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 
 | I want to… | Section | Touches production? |
 |---|---|---|
+| Scrape new or updated tracklists into bronze (locally or on AWS) | S. Scrape | No (bronze only; silver is a separate, guarded step) |
 | Look at new data, new communities or a new layout before anyone else sees it | A. Preview locally | No (reads the live layout state only) |
 | Put a new graph live at map.deepsets.io | B. Publish the graph | Yes |
 | Put a new version of the website live | C. Deploy the site | Yes |
@@ -19,6 +20,91 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
+
+### S. Scrape tracklists into bronze
+Bronze is the raw landing zone (Stage 1 below). Scraping never touches silver or the live map.
+
+**Locally** (writes `data/raw/bronze/`; at most 100 requests a run by default, ~20 min at the polite delay):
+```powershell
+uv run python -m src.scrapers.cli run --platform all --dry-run          # what would be fetched; 1 request per station
+uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, budget 100 requests
+uv run python -m src.scrapers.cli run --platform Mixmag HOR --budget 20 # budget shared by the two
+uv run python -m src.scrapers.cli reparse --platform BoilerRoom         # after a parser change: no requests
+```
+Each run prints `Run <runId>: committed` (or `NOT committed`, with the failing check in
+`bronze/runs/…/run=<runId>/quality.json`). Stations: `BoilerRoom`, `Mixmag` (Mixmag Lab), `HOR`,
+`ADE`, `TheLotRadio`, `KioskRadio` (`src/scrapers/platforms.py`). Supplementary sites run
+separately: `uv run python -m src.scrapers.ryser_run`, `uv run python -m src.scrapers.brizm_run`.
+
+**On AWS** (stage 4; writes `s3://<private-bucket>/bronze/`). Build, then plan and apply:
+```powershell
+uv run python -m src.build_scraper_lambda                                # build/scraper-lambda.zip
+terraform -chdir=infra/pipeline plan "-out=pipeline.tfplan"
+terraform -chdir=infra/pipeline apply pipeline.tfplan
+$sm = terraform -chdir=infra/pipeline output -raw scraper_state_machine_arn
+aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"budget\": 6}'
+```
+`budget` = requests to 1001tracklists for the whole execution, listings included, shared across
+`platforms` (default 100; anonymously the site answers ~48 set pages per visitor, then refuses
+for hours, so a run stops there and alerts: expected until an account is allowed).
+The run stops at the first access-limit answer (401/206/429), commits what it fetched, skips the
+remaining platforms and fails the execution as the alert (`SiteLimitReached`).
+Why did a run fail or take long? The per-page fetch timeline (outcome x HTTP status, blocks
+of failures, pages per hour; from the run's `_work/fetch/` files, so it works on uncommitted runs
+too; no requests to the site):
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+uv run python -m src.scrapers.fetch_timeline --s3 $bucket --run-id <runId> --platform BoilerRoom
+```
+Watch it in the Step Functions console (each step's input and output) or
+`aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The daily schedule
+(`deepsets-scraper-daily`, 03:00 London, budget 100) is **on** since 2026-12-14
+(`scraper_schedule_enabled`, default `true`; set `false` to pause). A failed execution emails `deepsets-alerts`.
+
+**The account cookie** (1001tracklists agreed, 2026-12-10). Copy the whole `Cookie` request
+header of a tracklist page while logged in (Edge F12 → Network → the page's *document* request →
+Request Headers). Treat it like a password: never in the repo, a chat or a logged command.
+- Locally: `TRACKLISTS_COOKIE=<value>` in this checkout's `.env` (gitignored). `run` says
+  `Logged in (account cookie)`; `--anonymous` leaves it out.
+- On AWS: an SSM SecureString, created and renewed by hand (Terraform only knows its name, so
+  the value never reaches the state file). From the `.env`, without printing it:
+```powershell
+$line = Select-String -Path .env -Pattern '^TRACKLISTS_COOKIE=' | Select-Object -First 1
+$cookie = $line.Line.Split('=', 2)[1].Trim().Trim('"')
+aws ssm put-parameter --name /deepsets/scraper/1001tracklists-cookie --type SecureString --overwrite --value $cookie
+Remove-Variable cookie, line
+```
+  Lambdas read it on a cold start; a missing parameter means anonymous. A `SiteLimitReached`
+  alert that says "the account cookie was sent, so it has probably expired" means: log in
+  again, copy the new header, update `.env` and the parameter.
+
+**Recover an uncommitted run's good pages** (no requests; e.g. a run that failed on
+`fetch_success_rate`): commits the run's `ok` pages as a new run.
+```powershell
+uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <runId> --s3 $bucket
+```
+
+**Backfill** (plan in the scraper design, stage 4 "Backfill"): the daily schedule *is* the
+backfill, up to 100 requests a day (~50 pages before the site's limit, logged in or not).
+`scraper_platforms` is `["BoilerRoom"]` until its backfill is done; then add the others (the
+list is in the variable's comment) and plan/apply.
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+# once: local 1001tracklists bronze -> S3 (immutable keys; no --delete)
+aws s3 sync data/raw/bronze/html/site=1001tracklists "s3://$bucket/bronze/html/site=1001tracklists"
+aws s3 sync data/raw/bronze/runs/site=1001tracklists "s3://$bucket/bronze/runs/site=1001tracklists"
+uv run python -m src.check_bronze_clean --s3 $bucket --platform BoilerRoom   # now and then
+```
+Don't run the local scraper on a day the schedule runs: the site's allowance is per visitor.
+
+**Bronze → silver** is deliberate, never automatic:
+```powershell
+uv run python -m src.check_bronze_clean                      # parse, clean, silver checks, graph build: writes nothing
+uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
+uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
+uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # the same from S3 bronze
+```
+Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
 ### A. Preview locally (nothing goes live)
 Everything below writes only to your laptop: `data/processed/` and the local fake bucket
@@ -355,14 +441,18 @@ mindmap
       src/resources/artist_merge_overrides.json
       versioned by git, recorded as gitCommit
     1 Bronze = raw
-      Scrape
-        src/data_crawlers
-        later src/scrapers, Lambda + Step Functions
-      Writes
-        1001_tracklist_htmls cache
-        data/raw/1001_tracklist_set_lists.csv
-        later bronze/html and bronze/runs
+      Scrape: src/scrapers
+        discover: 1 listing request per station
+        plan: recheck rules, cap 150
+        fetch: 1 page per 10 s
+        commit: parse, quality, manifest
+        local CLI or Lambda + Step Functions
+      Writes bronze/html and bronze/runs
+        sets, set_links, tracklists
+        set_index, fetch_log
+      Track processor: tracks_parsed
       Rule: immutable, never enriched
+      Legacy CSV still feeds silver
     2 Silver = clean facts
       uv run python -m src.main
       clean_data: split names, merge artists
@@ -402,7 +492,10 @@ mindmap
 
 The thread through all of it is **lineage**: the browser shows a `graphVersion` → its graph
 manifest names the silver `runId` → the silver manifest names the raw file and its SHA-256 →
-the raw file came from a scrape. Any map can be traced back to the exact input and code.
+the raw file came from a scrape. Any map can be traced back to the exact input and code. From
+bronze, the chain continues: the silver manifest lists every bronze `_manifest.json` it read →
+each names its `gitCommit`, parser version and counts → each `sets` row names the exact stored
+page (`source_html_key`) it was parsed from.
 
 ---
 
@@ -430,23 +523,76 @@ Version-controlled files that change how cleaning behaves:
 
 They are code, not data: their effect on a silver run is captured by `gitCommit` in its manifest.
 
-## Stage 1: bronze / raw (exists in legacy form; redesign in `docs/web_scraper_design.md`)
+## Stage 1: bronze / raw (exists since 2026-12-06; design in `docs/web_scraper_design.md`)
 **Purpose:** keep exactly what the sources said, so every later stage can be rebuilt from it.
+Commands: runbook S above.
 
-| | Today | Later (scraper design, stages 3–5) |
-|---|---|---|
-| Command | run the crawlers by hand | scheduled: EventBridge → Step Functions → Lambdas |
-| Code | `src/data_crawlers/scrape_live_1001tracklist_data.py`, `scrape_live_tracklist_data.py` | `src/scrapers/` (discover / fetch / parse per site), `bronze_store.py` |
-| Writes | `1001_tracklist_htmls/<set>.html` (cache), `1001Tracklist-BR-Index.html`, `data/raw/1001_tracklist_set_lists.csv`, `data/raw/live_tracklist_set_lists.csv` | `bronze/html/site=…/set_id=…/fetched=….html.gz` (immutable pages); `bronze/runs/site=…/channel=…/run=<runId>/` with `set_index.parquet`, `fetch_log.parquet`, `sets.parquet`, `set_tracks.parquet`, `quality.json`, `_manifest.json` (commit marker) |
-| Where | laptop | `s3://<private-bucket>/bronze/`, kept forever |
-| Checks | none | bronze data-quality checks; a failing run is never committed |
+**How a run works** (the same three steps locally and on AWS, `src/scrapers/cli.py`):
+
+```mermaid
+flowchart LR
+  L["listing request<br/>POST /ajax/get_data.php<br/>count=10,000,000"] --> P
+  B[(earlier runs:<br/>sets + set_index)] --> P
+  P["plan_step<br/>recheck rules, cap 150"] -->|plan.json| F
+  F["fetch_step x N<br/>1 page / 10 s"] -->|"bronze/html (gz)<br/>_work/fetch/NNNNN.json"| C
+  C["commit_step<br/>parse, quality"] -->|pass| M["tables + _manifest.json<br/>(run visible)"]
+  C -->|fail| Q["quality.json only<br/>(run invisible)"]
+```
+
+1. **Discover** (`sites/onethousandone.py: discover`): one POST to the station's listing
+   (`source_id` from `platforms.py`) returns every set: id, title, date, "IDed/total"
+   counts, link (title link, or the row's `onclick` `/tracklist/…` path). Sets found earlier
+   but never fetched (the backlog) are added.
+2. **Plan** (`recheck.py`): each set gets fetch / refetch / skip. New sets first (newest
+   first), then sets whose listing counts changed, then recent sets weekly, and sets with
+   unidentified tracks every 30 days (< 1 year old) or 180 days (1–3 years); complete or
+   frozen sets are skipped. At most 150 fetches per run; the rest are `over_cap` and come up
+   next run. Writes `set_index.parquet` and `_work/plan.json`.
+3. **Fetch** (`http.py: PoliteClient`): honest User-Agent, robots.txt, ≥ 8 s between requests,
+   back-off on 429/5xx. Each page is stored gzipped and never overwritten; bot-check pages are
+   not stored. 5 bot-check pages or 403s in a row stop the run.
+4. **Commit**: parse every stored page (`parse`: DJ, date, links, one row per track with raw
+   text, artist links and ID status), run the bronze checks (`quality.py`), write the tables,
+   then `_manifest.json` last. A run without a manifest is invisible to every reader.
+
+**Where it runs:** laptop (`data/raw/bronze/`) or AWS (`s3://<private-bucket>/bronze/`):
+EventBridge Scheduler → Step Functions (`deepsets-scraper`: a Map over stations, one at a time;
+per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lambdas
+(`deepsets-scraper-plan|fetch|commit`, one package). Terraform: `infra/pipeline/scraper.tf`.
+
+**Layout** (`bronze_store.py`; the full contract is in the scraper design):
+
+| Key | What |
+|---|---|
+| `bronze/html/site=<site>/set_id=<id>/fetched=<ts>.html.gz` | every fetched page, immutable |
+| `bronze/runs/site=<site>/platform=<station>/run=<runId>/set_index.parquet` | the listing and the plan's decision per set |
+| `…/fetch_log.parquet` | every request: status, outcome, page key, SHA-256 |
+| `…/sets.parquet` | one row per set: `set_id`, `platform`, `set_url`, DJ, date, counts, lineage |
+| `…/set_links.parquet` | YouTube / SoundCloud / Mixcloud / 1001.tl links |
+| `…/tracklists.parquet` | one row per track: `(set_id, track_position)`, raw text, artists, ID status |
+| `…/quality.json`, `…/_manifest.json` | checks; commit marker (written last) |
+| `…/_work/` | step-to-step state (plan, per-page fetch rows) |
+
+- **Current view:** the newest fetch of each set across committed runs (`current_view`).
+- **Track processor** (`src/scrapers/track_parser.py`): splits each raw track string into
+  artists, featured artists, title, remixers, remix type and labels, with a confidence;
+  `data/processed/tracks_parsed.parquet`.
+- **Supplementary sites:** ryser.id and Brizm land in the same layout (`site=ryser`,
+  `site=brizm`); private, not yet used by silver.
+- **Legacy (still the silver input until the backfill):** `src/data_crawlers/`,
+  `data/raw/1001_tracklist_set_lists.csv`, `1001_tracklist_htmls/`.
 
 **Rules:** immutable (pages are never overwritten), never enriched (no genres, no communities).
 
 ## Stage 2: silver, the cleaned facts (exists since step 1.3)
 **Purpose:** one clean, deduplicated, typed table of set lists that every product can reuse.
 
-- **Command:** `uv run python -m src.main` (optionally `--raw-source <path or s3:// URI>`).
+- **Command:** `uv run python -m src.main` (optionally `--raw-source <path or s3:// URI>`, or
+  `--raw-source bronze --write-silver`; check bronze first with `src.check_bronze_clean`).
+- **From bronze:** `load_bronze_set_lists` maps bronze to the legacy columns; the track
+  processor's high/medium parses replace the regex split (`apply_parsed_tracks`): artist
+  columns are main artists only; `FeaturedArtists` keeps "ft." names for display (never
+  nodes); unreleased "ID - ID" rows stay (no artist, so no node) and are marked by `id_status`.
 - **Code path:** `load_raw_tracklists` (`src/utils/data_loading.py`) → `clean_data`
   (`src/clean_br_data.py`: split multi-artist names, fuzzy-merge artist spellings) →
   `write_silver_run` (`src/silver.py`).
@@ -471,7 +617,8 @@ They are code, not data: their effect on a silver run is captured by `gitCommit`
   (plan step 3.2); run folders never change, so syncing is safe.
 - **Checks (`src/silver_quality.py`, step 1.3b), before anything is written:**
   - critical (no run written): required columns; not empty; rows fell > 50% vs. the previous
-    run; nulls in `DJ`, `DJ0`, `Date`, `Number`; `Date` not ISO; `Number` < 1; `Artist0` null > 1%.
+    run; nulls in `DJ`, `DJ0`, `Date`, `Number`; `Date` not ISO; `Number` < 1; `Artist0` null > 1%
+    (rows marked as unreleased IDs don't count).
   - warn (run written, listed in the console): rows changed > 20%; `TrackName` null > 5%;
     duplicate `(DJ, Date, Number)` rows, with the affected sets.
   - Every result is stored in the manifest's `quality` block, with `previousRunId`.
@@ -585,7 +732,8 @@ computed in the browser.
 ## Which checks run when
 | When | Check | Code | Stops what |
 |---|---|---|---|
-| Scrape (later) | Bronze data quality | `src/scrapers/` | A bad run being committed |
+| Scrape | Bronze data quality: run completed, listing found sets, fetch and parse rates, keys and positions | `src/scrapers/quality.py` | A bad run being committed (and, on AWS, fails the execution → alert) |
+| Before bronze → silver | Clean + silver checks + graph build, writing nothing | `src/check_bronze_clean.py` | Partial bronze replacing silver |
 | Clean | Manifest last; unchanged data reused | `src/silver.py` | Half-written or duplicate runs |
 | Clean | Silver data quality: row counts, nulls, formats, duplicates | `src/silver_quality.py` | Bad data reaching gold |
 | Tests (`pytest`, `npm test`) | Golden file; unit tests | `tests/`, `web/src/**/*.test.ts` | Code drift between exporter and validator |
