@@ -1,5 +1,5 @@
 event: meta
-data: {"conversationId":"c_test","messageId":"m_test","graphVersion":"20260101T000000Z-dfc9dc3c"}
+data: {"conversationId":"c_test","messageId":"m_test","graphVersion":"20260101T000000Z-71938b76"}
 
 event: status
 data: {"label":"Thinking…"}
