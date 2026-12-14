@@ -127,6 +127,26 @@ def _git() -> dict:
     return git_revision()
 
 
+def _previous_runs(store: BronzeStore, run: RunRef, mode: str, parsed: list[ParsedSet]) -> dict:
+    """What the quality checks compare with: the last full listing's set count, and the newest
+    ``tracklist_hash`` per set from the committed runs (this run isn't committed yet). Reparses
+    and index-only runs fetch nothing, so they compare with nothing."""
+    if mode in ("reparse", "seed_index"):
+        return {}
+    previous_discovered = None
+    for ref in reversed(store.committed_runs(run.site, run.platform)):
+        counts = store.manifest(ref).get("counts", {})
+        if counts.get("discoveryStopReason") == "end_of_listing" and counts.get("discovered"):
+            previous_discovered = counts["discovered"]
+            break
+    previous_hashes = None
+    if parsed:
+        sets = store.all_rows(run.site, run.platform, "sets")
+        newest = sets.sort_values(["fetched_at", "parser_version", "run_id"]).groupby("set_id")
+        previous_hashes = newest["tracklist_hash"].last().to_dict()
+    return {"previous_discovered": previous_discovered, "previous_hashes": previous_hashes}
+
+
 def write_run(
     store: BronzeStore,
     run: RunRef,
@@ -155,6 +175,7 @@ def write_run(
         aborted=aborted,
         discovery_stop=discovery_stop,
         limit_reached=limit_reached,
+        **_previous_runs(store, run, mode, parsed),
     )
     files = {
         "set_index": (

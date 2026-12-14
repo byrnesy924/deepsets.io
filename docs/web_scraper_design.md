@@ -237,7 +237,9 @@ listing. A set "has open IDs" when any track is `full_id` or `partial_id`.
   which differs on every load (ads, view counts).
 
 ### HTTP behaviour
-- Check `robots.txt` once per run; never request a disallowed path.
+- Check `robots.txt` once per run; never request a disallowed path. Rules are matched as RFC
+  9309 says (longest match wins), by our own `Robots` in `http.py`: `urllib.robotparser` used the
+  first matching rule before its 2025 patch releases, so the answer depended on the Python version.
 - Honest User-Agent naming the project; no cookies, no browser imitation.
 - Locally: 8–12 s between requests (robots `Crawl-delay: 8` plus jitter). On AWS the state
   machine's `Wait` does this.
@@ -473,9 +475,11 @@ manifest. **Critical** failures stop the run before the commit; **warnings** are
 | Missing dates | warning | `set_date` null for > 2% of sets |
 | Unidentified tracks | info | `id_status` counts per run |
 | Parse warnings | info | counts per warning (`ided_count_mismatch`, `cache_encoding_lossy`, …) |
+| Discovery count drop | warning | a full listing (`end_of_listing`) finds ≥ 95% of the sets the last committed full listing found; partial walks aren't compared |
+| Unchanged re-fetches | info | of the sets fetched before, how many came back with the same `tracklist_hash` (and how many sets are new); a rising share means the recheck rules fetch too often |
 
-Not built yet: comparing the discovered count with the previous full run, and counting
-unchanged re-fetches per run (the recheck plan already uses `tracklist_hash` history).
+The last two compare with the committed runs (`_previous_runs` in `src/scrapers/cli.py`: the
+manifests, and the `sets` tables the plan step reads anyway); added 2026-12-14.
 
 ### 8. Retention
 - `bronze/html/`: kept forever (small, and the only copy of the source). S3 versioning on.

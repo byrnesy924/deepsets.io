@@ -15,6 +15,8 @@ MIN_ATTEMPTS = 10
 FETCH_OK_RATE = 0.90
 PARSE_OK_RATE = 0.95
 MISSING_DATE_RATE = 0.02
+# A full listing may shrink a little (sets removed); more than this suggests a broken listing.
+DISCOVERY_DROP = 0.05
 
 
 def _check(name: str, level: str, passed: bool, detail: str) -> dict:
@@ -51,7 +53,12 @@ def run_checks(
     aborted: str | None = None,
     discovery_stop: str | None = None,
     limit_reached: str | None = None,
+    previous_discovered: int | None = None,
+    previous_hashes: dict[str, str] | None = None,
 ) -> dict:
+    """``previous_discovered``: the set count of the last committed full listing
+    (``end_of_listing``); ``previous_hashes``: the newest committed ``tracklist_hash`` per set.
+    Both optional: without them the checks against earlier runs are left out."""
     checks = [_check("run_completed", "critical", aborted is None, aborted or "ok")]
     # Stopping at the site's access limit is expected behaviour, not a broken run: the pages
     # fetched before it are kept (a warning, and the state machine alerts on it).
@@ -70,6 +77,17 @@ def run_checks(
     if discovered is not None and complete:
         checks.append(
             _check("discovery_found_sets", "critical", discovered > 0, f"{discovered} sets")
+        )
+
+    # Compared only between full listings: a partial walk finds fewer sets by design.
+    if discovery_stop == "end_of_listing" and previous_discovered and discovered is not None:
+        checks.append(
+            _check(
+                "discovery_count_drop",
+                "warning",
+                discovered >= previous_discovered * (1 - DISCOVERY_DROP),
+                f"{discovered} sets vs {previous_discovered} in the last full listing",
+            )
         )
 
     # "limited" = the site's quota answer, not a failed page; it ends the run (see http.py).
@@ -108,6 +126,18 @@ def run_checks(
         tracks = [t for p in parsed for t in p.tracks]
         status = Counter(t.id_status for t in tracks)
         checks.append(_check("unidentified_tracks", "info", True, f"{dict(status)}"))
+        if previous_hashes is not None:
+            again = [p for p in parsed if p.set_row.set_id in previous_hashes]
+            same = sum(p.set_row.tracklist_hash == previous_hashes[p.set_row.set_id] for p in again)
+            checks.append(
+                _check(
+                    "unchanged_refetches",
+                    "info",
+                    True,
+                    f"{same}/{len(again)} re-fetched sets unchanged; "
+                    f"{len(parsed) - len(again)} new",
+                )
+            )
         warned = Counter(w for p in parsed for w in p.set_row.parse_warnings)
         checks.append(_check("parse_warnings", "info", True, f"{dict(warned)}"))
 

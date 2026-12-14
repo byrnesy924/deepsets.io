@@ -2,7 +2,8 @@
 
 - Honest User-Agent, no browser imitation. No cookies, except an account's session cookie
   when the site has agreed to it (``cookie``, sent to ``cookie_host`` only; never logged).
-- Obeys robots.txt (fetched once per client): a disallowed URL is never requested.
+- Obeys robots.txt (fetched once per client): a disallowed URL is never requested. Rules are
+  matched as RFC 9309 says (``Robots``), the same on every Python version.
 - Waits ``min_delay`` + random jitter between requests (robots ``Crawl-delay`` if larger).
 - ``limit_statuses``: the site's access-limit answers ("limited"), never retried; the caller
   stops its run at the first one. 1001tracklists uses ``LIMIT_STATUSES`` (401 / 206 / 429: it
@@ -19,15 +20,78 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
-from urllib.robotparser import RobotFileParser
+from urllib.parse import unquote, urlsplit
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+class Robots:
+    """robots.txt rules, matched as RFC 9309 says: the longest matching rule wins, ``Allow`` on
+    a tie, ``*`` and a trailing ``$`` in paths. ``urllib.robotparser`` used the first matching
+    rule until its 2025 patch releases (so ``Allow: /`` before ``Disallow: /user/`` allowed
+    everything on an older Python, e.g. CI's 3.12.3); this gives one answer everywhere.
+
+    Same ``can_fetch`` / ``crawl_delay`` methods as ``RobotFileParser``. Groups: the ones naming
+    the agent's product token (``deepsets`` in ``deepsets/1.0 (+…)``), else ``*``."""
+
+    def __init__(self, lines: list[str]):
+        self._groups: list[tuple[set[str], list[tuple[bool, str]], float | None]] = []
+        agents: set[str] | None = None
+        for raw in lines:
+            key, _, value = raw.split("#", 1)[0].partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if key == "user-agent":
+                if agents is None or self._groups[-1][1] or self._groups[-1][2] is not None:
+                    agents = set()
+                    self._groups.append((agents, [], None))
+                agents.add(value.lower())
+            elif agents is None:
+                continue  # rules before any User-agent line belong to no group
+            elif key in ("allow", "disallow") and value:
+                self._groups[-1][1].append((key == "allow", value))
+            elif key == "crawl-delay":
+                try:
+                    self._groups[-1] = (*self._groups[-1][:2], float(value))
+                except ValueError:
+                    logger.warning("robots.txt: unreadable Crawl-delay %r", value)
+
+    def _for(self, user_agent: str) -> list[tuple[set[str], list, float | None]]:
+        token = user_agent.split("/", 1)[0].strip().lower()
+        named = [g for g in self._groups if token in g[0]]
+        return named or [g for g in self._groups if "*" in g[0]]
+
+    @staticmethod
+    def _length(pattern: str, target: str) -> int:
+        """Length of ``pattern`` when it matches the start of ``target``, else -1."""
+        anchored = pattern.endswith("$")
+        body = re.escape(unquote(pattern[:-1] if anchored else pattern)).replace(r"\*", ".*")
+        return len(pattern) if re.match(body + (r"\Z" if anchored else ""), target) else -1
+
+    def can_fetch(self, user_agent: str, url: str) -> bool:
+        parts = urlsplit(url)
+        target = unquote(parts.path or "/") + (f"?{unquote(parts.query)}" if parts.query else "")
+        if target == "/robots.txt":
+            return True
+        best, allow = -1, True
+        for _, rules, _ in self._for(user_agent):
+            for allows, pattern in rules:
+                n = self._length(pattern, target)
+                if n > best:
+                    best, allow = n, allows
+                elif n == best >= 0 and allows:
+                    allow = True  # a tie goes to Allow
+        return allow
+
+    def crawl_delay(self, user_agent: str) -> float | None:
+        delays = [g[2] for g in self._for(user_agent) if g[2] is not None]
+        return max(delays) if delays else None
+
 
 # 1001tracklists' "you've had enough" answers: 401 (log in to see more), 206 (a cut-short
 # page, seen in the same refusal blocks) and 429 (too many requests).
@@ -100,16 +164,15 @@ class PoliteClient:
         self._rng = rng or random.Random()
         self._last_request: float | None = None
         self._consecutive_403 = 0
-        self._robots: dict[str, RobotFileParser] = {}
+        self._robots: dict[str, Robots] = {}  # or a RobotFileParser (same two methods)
         self.requests_made = 0
 
     # ------------------------------------------------------------ robots.txt
 
-    def _robots_for(self, url: str) -> RobotFileParser:
+    def _robots_for(self, url: str) -> Robots:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         if origin not in self._robots:
-            parser = RobotFileParser()
             self._wait_turn()
             try:
                 response = self.session.get(f"{origin}/robots.txt", timeout=self.timeout)
@@ -117,7 +180,7 @@ class PoliteClient:
             except requests.RequestException as exc:
                 logger.warning("robots.txt unavailable for %s: %s", origin, exc)
                 lines = []
-            parser.parse(lines)
+            parser = Robots(lines)
             self._robots[origin] = parser
             delay = parser.crawl_delay(self.user_agent)
             if delay and float(delay) > self.min_delay:
