@@ -25,7 +25,9 @@ locals {
   chat_table_arn    = "arn:aws:dynamodb:${local.region}:${local.account_id}:table/${local.chat}"
   chat_log_group    = "arn:aws:logs:${local.region}:${local.account_id}:log-group:/aws/lambda/${local.chat}"
   chat_secret_arn   = "arn:aws:ssm:${local.region}:${local.account_id}:parameter/deepsets/chat/origin-secret"
-  state_bucket_arn  = "arn:aws:s3:::boiler-room-tfstate-${local.account_id}"
+  # The chat's gold file in the private bucket (infra/pipeline/main.tf; src/export_chat_sets.py).
+  chat_sets_arn    = "arn:aws:s3:::boiler-room-data-${local.account_id}/gold/chat/*"
+  state_bucket_arn = "arn:aws:s3:::boiler-room-tfstate-${local.account_id}"
 }
 
 # --- 1. The ceiling for the chat Lambda's role --------------------------------------------
@@ -45,6 +47,11 @@ data "aws_iam_policy_document" "chat_boundary" {
     sid       = "ChatTable"
     actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"]
     resources = [local.chat_table_arn]
+  }
+  statement {
+    sid       = "ChatSetsRead" # read only, one prefix; no ListBucket (the pointer key is known)
+    actions   = ["s3:GetObject"]
+    resources = [local.chat_sets_arn]
   }
   # The AI-engineering feature adds its LLM access here (an LLM-key parameter or a Bedrock
   # action), deliberately, before the chat role's own policy can use it.
