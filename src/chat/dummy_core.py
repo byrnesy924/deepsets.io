@@ -8,7 +8,7 @@ class DummyCore:
 
         self.pace = pace  # 0 in tests: no waiting
 
-    async def answer(self, turn, graph):
+    async def answer(self, turn, graph, sets=None):
         """A dummy core that mimics what the LLM would do - a placeholder for the AI engineering"""
 
         yield events.Status("Thinking...")

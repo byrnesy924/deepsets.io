@@ -84,6 +84,7 @@ dependencies = [
 [package.dev-dependencies]
 chat = [
     { name = "fastapi" },
+    { name = "pyarrow" },
     { name = "uvicorn" },
 ]
 dev = [
@@ -119,6 +120,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 chat = [
     { name = "fastapi", specifier = ">=0.165.2" },
+    { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
 dev = [

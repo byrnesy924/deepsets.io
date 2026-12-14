@@ -19,6 +19,7 @@ from typing import Literal, Protocol
 
 from src.chat.events import CoreEvent
 from src.chat.graph import ChatGraph
+from src.chat.sets import SetLists
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,9 @@ class ChatTurn:
 
 
 class ChatCore(Protocol):
-    def answer(self, turn: ChatTurn, graph: ChatGraph) -> AsyncIterator[CoreEvent]:
-        """An async generator of events for one turn."""
+    def answer(
+        self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
+    ) -> AsyncIterator[CoreEvent]:
+        """An async generator of events for one turn. ``sets`` (the sets and their tracklists)
+        is None when bronze isn't configured or couldn't be read: answer from the graph alone."""
         ...

@@ -4,7 +4,8 @@
     terraform -chdir=infra/chat plan "-out=chat.tfplan"      # picks up the new zip by its hash
 
 What goes in (and nothing else):
-- the chat code: src/chat/*.py and src/graph_contract.py (no tests, no pipeline code);
+- the chat code: src/chat/*.py, src/graph_contract.py and src/storage.py (no tests, no
+  pipeline code);
 - the `chat` dependency group (FastAPI, uvicorn, ...), installed for the Lambda's platform:
   Linux on arm64 (Graviton, ~20% cheaper than x86), CPython 3.13, binary wheels only;
 - run.sh, the handler the Lambda Web Adapter starts (it must be executable inside the zip).
@@ -27,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build" / "chat-lambda.zip"
 PYTHON_VERSION = "3.13"  # must match the Lambda runtime in infra/chat (python3.13)
 PLATFORM = "aarch64-manylinux2014"  # must match architectures = ["arm64"]
-CODE = ["src/chat/*.py", "src/graph_contract.py"]
+CODE = ["src/chat/*.py", "src/graph_contract.py", "src/storage.py"]
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)  # the earliest a zip can store
 
 RUN_SH = """\

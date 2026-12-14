@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import secrets
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -34,6 +35,7 @@ from src.chat.graph import DEFAULT_BASE_URL, GraphLoader
 from src.chat.harness import PING_SECONDS, run_turn
 from src.chat.limits import DynamoLimits, LimitSettings, client_key
 from src.chat.request import RequestError, parse_turn
+from src.chat.sets import SetListsLoader
 from src.chat.telemetry import TurnSummary, print_turn
 
 log = logging.getLogger(__name__)
@@ -58,10 +60,11 @@ def create_app(
     origin_secret: str,
     limits: DynamoLimits | None = None,
     feedback: DynamoFeedback | None = None,
+    set_lists: SetListsLoader | None = None,
     ping_seconds: float = PING_SECONDS,
 ) -> FastAPI:
     """``limits=None`` / ``feedback=None``: no rate limits or spend cap, feedback only logged
-    (local development only)."""
+    (local development only). ``set_lists=None``: the core gets the graph only."""
     if not origin_secret:
         raise ValueError("origin_secret must be set: without it anyone could call the API")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -135,11 +138,18 @@ def create_app(
         except Exception:
             log.exception("no graph available")
             return _error(RequestError("upstream", 502, "The map data couldn't be loaded."))
+        sets = None
+        if set_lists is not None:  # helpful, not essential: without it, answer from the graph
+            try:
+                sets = await asyncio.to_thread(set_lists.get)
+            except Exception:
+                log.exception("set lists unavailable; answering from the graph only")
         return StreamingResponse(
             run_turn(
                 turn,
                 core,
                 graph,
+                sets=sets,
                 ping_seconds=ping_seconds,
                 on_usage=record_usage if limits is not None else None,
                 on_turn=log_turn,
@@ -171,10 +181,24 @@ def origin_secret_from_env() -> str:
     return ""
 
 
+def set_lists_from_env() -> SetListsLoader | None:
+    """Bronze from the private bucket CHAT_BRONZE_BUCKET (Lambda), or the folder CHAT_BRONZE_DIR
+    holding ``bronze/`` (local, e.g. data/raw). Neither: None (graph-only answers)."""
+    from src.storage import LocalStorage, S3Storage  # boto3: the Lambda runtime provides it
+
+    if bucket := os.environ.get("CHAT_BRONZE_BUCKET"):
+        return SetListsLoader(S3Storage(bucket))
+    if folder := os.environ.get("CHAT_BRONZE_DIR"):
+        return SetListsLoader(LocalStorage(Path(folder)))
+    log.warning("CHAT_BRONZE_BUCKET / CHAT_BRONZE_DIR not set: no sets or tracklists")
+    return None
+
+
 def create_default_app() -> FastAPI:
     """The app as deployed, configured by environment variables: CHAT_ORIGIN_SECRET or
     CHAT_ORIGIN_SECRET_PARAM (one is required), CHAT_TABLE (unset: no limits, local development
-    only), CHAT_GRAPH_BASE_URL, CHAT_CORE, and the limits in src/chat/limits.py."""
+    only), CHAT_GRAPH_BASE_URL, CHAT_BRONZE_BUCKET or CHAT_BRONZE_DIR, CHAT_CORE, and the limits
+    in src/chat/limits.py."""
     logging.basicConfig(level=logging.INFO)
     table = os.environ.get("CHAT_TABLE")
     if not table:
@@ -185,4 +209,5 @@ def create_default_app() -> FastAPI:
         origin_secret=origin_secret_from_env(),
         limits=DynamoLimits(table, LimitSettings.from_env()) if table else None,
         feedback=DynamoFeedback(table) if table else None,
+        set_lists=set_lists_from_env(),
     )

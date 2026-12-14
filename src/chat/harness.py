@@ -33,6 +33,7 @@ from src.chat.events import (
 )
 from src.chat.graph import ChatGraph
 from src.chat.links import LinkGuard, clean_focus
+from src.chat.sets import SetLists
 from src.chat.telemetry import TurnSummary
 
 log = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ async def run_turn(
     core: ChatCore,
     graph: ChatGraph,
     *,
+    sets: SetLists | None = None,
     ping_seconds: float = PING_SECONDS,
     on_usage: Callable[[Usage], None | Awaitable[None]] | None = None,
     on_turn: Callable[[TurnSummary], None] | None = None,
@@ -77,7 +79,7 @@ async def run_turn(
     queue: asyncio.Queue = asyncio.Queue()
 
     async def pump() -> None:
-        events = core.answer(turn, graph)
+        events = core.answer(turn, graph, sets)
         try:
             async for event in events:
                 await queue.put(event)
