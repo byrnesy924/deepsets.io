@@ -5,6 +5,8 @@ AWS jobs) that publish raw set lists; this pipeline only reads them via ``load_r
 
     uv run python -m src.main                                  # local data/raw/ file
     uv run python -m src.main --raw-source s3://bucket/key.csv # any pandas-readable URI
+    uv run python -m src.main --raw-source bronze --write-silver             # local bronze
+    uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # S3 bronze
 """
 
 import argparse
@@ -50,7 +52,18 @@ def parse_args() -> argparse.Namespace:
             "Check first with: uv run python -m src.check_bronze_clean"
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--s3",
+        metavar="BUCKET",
+        help=(
+            "with --raw-source bronze: read the bronze the AWS scraper wrote in this bucket "
+            "(terraform output private_bucket) instead of data/raw/bronze/; nothing is downloaded"
+        ),
+    )
+    args = parser.parse_args()
+    if args.s3 and str(args.raw_source) != "bronze":
+        parser.error("--s3 needs --raw-source bronze")
+    return args
 
 
 if __name__ == "__main__":
@@ -58,13 +71,21 @@ if __name__ == "__main__":
     if str(args.raw_source) == "bronze" and not args.write_silver:
         raise SystemExit(
             "Bronze data would become a new silver run. Check it first (writes nothing): "
-            "uv run python -m src.check_bronze_clean; then rerun with --write-silver."
+            "uv run python -m src.check_bronze_clean"
+            + (f" --s3 {args.s3}" if args.s3 else "")
+            + "; then rerun with --write-silver."
         )
     register_graphistry()
 
     parsed_tracks = None
     if str(args.raw_source) == "bronze":
-        raw_df, inputs = load_bronze_set_lists()
+        storage = None
+        if args.s3:
+            from src.storage import S3Storage
+
+            storage = S3Storage(args.s3)
+        # Inputs are the bronze run manifests read (s3:// URIs for S3), kept as silver lineage.
+        raw_df, inputs = load_bronze_set_lists(storage=storage)
         # Parse the track strings of exactly these rows (never a stale tracks_parsed file).
         parsed_tracks = parse_bronze_set_lists(raw_df, load_no_split_names())
         parsed_tracks.to_parquet(PATHS.processed.tracks_parsed, index=False)

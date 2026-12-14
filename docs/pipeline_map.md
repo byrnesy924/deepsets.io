@@ -102,6 +102,7 @@ Don't run the local scraper on a day the schedule runs: the site's allowance is 
 uv run python -m src.check_bronze_clean                      # parse, clean, silver checks, graph build: writes nothing
 uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
 uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
+uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # the same from S3 bronze
 ```
 Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
