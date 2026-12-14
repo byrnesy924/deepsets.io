@@ -145,10 +145,10 @@ data "aws_iam_policy_document" "scraper_deployer" {
     resources = [aws_iam_openid_connect_provider.github.arn]
   }
 
-  # The Lambda package.
+  # The Lambda package. PutObjectTagging: the provider's default_tags are sent with the upload.
   statement {
     sid       = "Package"
-    actions   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:PutObject"]
+    actions   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]
     resources = ["${local.scraper_data_bucket}/artifacts/scraper-lambda.zip"]
   }
 
