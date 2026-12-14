@@ -469,3 +469,42 @@ def test_a_warm_anonymous_lambda_picks_up_a_cookie_created_later(monkeypatch):
         )
         second = aws_lambda._get_client()
         assert second.logged_in and aws_lambda._get_client() is second  # kept once logged in
+
+
+def _check(result, name):
+    return next((c for c in result.quality["checks"] if c["name"] == name), None)
+
+
+def test_a_run_is_compared_with_the_previous_runs(store):
+    clock = Clock(datetime(2026, 12, 6, tzinfo=UTC))
+    first = _scrape_one(store, clock)
+    assert _check(first, "discovery_count_drop") is None  # nothing to compare with yet
+    assert _check(first, "unchanged_refetches")["detail"] == "0/0 re-fetched sets unchanged; 1 new"
+    clock.t += timedelta(days=1)
+    second = _scrape_one(store, clock)  # the same page again: same tracklist_hash
+    assert _check(second, "unchanged_refetches")["detail"] == (
+        "1/1 re-fetched sets unchanged; 0 new"
+    )
+    drop = _check(second, "discovery_count_drop")
+    assert drop["passed"] and drop["detail"] == "15 sets vs 15 in the last full listing"
+
+
+def test_a_shrunken_full_listing_is_a_warning():
+    from src.scrapers.quality import run_checks
+
+    def quality(stop, discovered):
+        return run_checks(
+            mode="incremental",
+            discovered=discovered,
+            fetch_log=[],
+            parsed=[],
+            discovery_stop=stop,
+            previous_discovered=100,
+        )
+
+    shrunk = quality("end_of_listing", 90)
+    drop = next(c for c in shrunk["checks"] if c["name"] == "discovery_count_drop")
+    assert (drop["level"], drop["passed"], shrunk["status"]) == ("warning", False, "pass")
+    assert quality("end_of_listing", 96)["warnings"] == 0
+    # A partial walk finds fewer sets by design: not compared.
+    assert all(c["name"] != "discovery_count_drop" for c in quality("count_reached", 10)["checks"])
