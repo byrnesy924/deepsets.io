@@ -133,3 +133,47 @@ def test_no_cookie_is_anonymous_and_a_cookie_needs_a_host():
     assert "Cookie" not in session.sent_headers[0]
     with pytest.raises(ValueError):
         PoliteClient(cookie="guid=abc")
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed"),
+    [
+        ("/user/someone/index.html", False),  # longest match beats an earlier "Allow: /"
+        ("/user/public/a", True),  # longer Allow wins
+        ("/tracklist/a.html", True),
+        ("/search?q=x", False),  # wildcard
+        ("/a.php", False),  # "$" anchor
+        ("/a.php5", True),
+        ("/robots.txt", True),
+    ],
+)
+def test_robots_rules_match_as_rfc_9309_says(path, allowed):
+    from src.scrapers.http import Robots
+
+    robots = Robots(
+        [
+            "# comment",
+            "User-agent: *",
+            "Allow: /",
+            "Disallow: /user/",
+            "Allow: /user/public/",
+            "Disallow: /*?q=",
+            "Disallow: /*.php$",
+            "Crawl-delay: 5",
+            "",
+            "User-agent: otherbot",
+            "Disallow: /",
+        ]
+    )
+    agent = "deepsets/1.0 (+https://example.test)"
+    assert robots.can_fetch(agent, f"https://s.test{path}") is allowed
+    assert robots.crawl_delay("deepsets/1.0") == 5
+    assert not robots.can_fetch("OtherBot/2", "https://s.test/tracklist/a.html")
+
+
+def test_a_group_naming_our_agent_replaces_the_star_group():
+    from src.scrapers.http import Robots
+
+    robots = Robots(["User-agent: *", "Disallow: /", "User-agent: deepsets", "Disallow: /x/"])
+    assert robots.can_fetch("deepsets/1.0", "https://s.test/a")
+    assert not robots.can_fetch("deepsets/1.0", "https://s.test/x/1")
