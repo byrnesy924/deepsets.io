@@ -1,106 +1,87 @@
-import io
+import gzip
 import json
-from datetime import UTC, date, datetime
+from datetime import date
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-import pytest
+import pandas as pd
 
 from src.chat.sets import LATEST_KEY, SetLists
 from src.export_chat_sets import build_payload, publish
 from src.storage import LocalStorage
+from src.web_plays import _play_records
 
 
-def _set(set_id, fetched, title="Set", djs=("Skream",), day=date(2020, 1, 1), parser="1"):
-    return {
-        "set_id": set_id, "site": set_id.split(":")[0], "platform": "?",
-        "set_url": f"https://example.test/{set_id}", "set_title_raw": title,
-        "dj_names": list(djs), "set_date": day, "event_raw": None, "genres_raw": ["Dubstep"],
-        "duration_raw": None, "track_count": 2, "ided_count": 1,
-        "fetched_at": datetime(2026, 1, fetched, tzinfo=UTC), "parser_version": parser,
-    }  # fmt: skip
+def _row(dj, day, number, track, artists, remixers=(), genre="Dubstep", **extra):
+    row = {"DJ": dj, "Date": day, "Number": number, "TrackName": track, "Genre": genre}
+    row.update({f"DJ{i}": n for i, n in enumerate(dj.split(" & "))})
+    row.update({f"Artist{i}": a for i, a in enumerate(artists)})
+    row.update({f"RemixOrEdit{i}": r for i, r in enumerate(remixers)})
+    return row | extra
 
 
-def _track(set_id, position, title):
-    return {
-        "set_id": set_id, "track_position": position, "is_played_with": False,
-        "cue_seconds": None, "track_text_raw": f"A - {title}", "name_raw": title,
-        "artist_raw": "A", "label_raw": None, "artist_names": ["A"], "artist_roles": ["artist"],
-        "remix_type_raw": None, "id_status": "full_id", "track_url": None,
-    }  # fmt: skip
-
-
-class Bronze:
-    def __init__(self, root):
-        self.storage = LocalStorage(root)
-
-    def run(self, site, platform, run_id, sets, tracks=(), links=(), commit=True):
-        prefix = f"bronze/runs/site={site}/platform={platform}/run={run_id}/"
-        for name, rows in (("sets", sets), ("tracklists", tracks), ("set_links", links)):
-            rows = [dict(r, platform=platform) if name == "sets" else r for r in rows]
-            buffer = io.BytesIO()
-            pq.write_table(pa.Table.from_pylist(rows), buffer)
-            self.storage.put(f"{prefix}{name}.parquet", buffer.getvalue(), content_type="x")
-        if commit:
-            self.storage.put(f"{prefix}_manifest.json", json.dumps({}).encode(), content_type="x")
-
-
-@pytest.fixture
-def bronze(tmp_path):
-    return Bronze(tmp_path / "raw")
+LEGACY = pd.DataFrame(
+    [
+        _row("Skream & Benga", "2020-01-01", 2, "Second", ["Mala"]),
+        _row("Skream & Benga", "2020-01-01", 1, "First", ["Mala", "Coki"], ["Coki"]),
+        _row("Skream", "2015-05-05", 1, None, [], genre=None),  # an unidentified track
+    ]
+)
 
 
 def _by_id(payload):
     return {s["set_id"]: s for s in payload["sets"]}
 
 
-def test_newest_fetch_wins_and_its_tracks_come_with_it(bronze):
-    s = "1001tracklists:a"
-    bronze.run("1001tracklists", "BoilerRoom", "r1", [_set(s, 1, "Old")], [_track(s, 1, "Old")])
-    tracks = [_track(s, 2, "Second"), _track(s, 1, "First")]
-    bronze.run("1001tracklists", "BoilerRoom", "r2", [_set(s, 2, "New")], tracks)
-    got = _by_id(build_payload(bronze.storage))[s]
-    assert got["title"] == "New"
-    assert [t["title"] for t in got["tracks"]] == ["First", "Second"]
+def test_legacy_silver_gives_one_set_per_dj_and_date_in_running_order():
+    payload = build_payload(LEGACY, "run1")
+    assert payload["silverRunId"] == "run1"
+    sets = _by_id(payload)
+    assert set(sets) == {"legacy:2020-01-01:Skream & Benga", "legacy:2015-05-05:Skream"}
+    pair = sets["legacy:2020-01-01:Skream & Benga"]
+    assert pair["dj_names"] == ["Skream", "Benga"]  # the graph's node ids
+    assert [t["title"] for t in pair["tracks"]] == ["First", "Second"]
+    assert pair["tracks"][0]["artist"] == "Mala & Coki"
+    assert pair["tracks"][0]["remixers"] == ["Coki"]
+    assert pair["set_url"] is None and pair["platforms"] == []
+    unknown = sets["legacy:2015-05-05:Skream"]["tracks"][0]
+    assert (unknown["title"], unknown["artist"], unknown["genre"]) == ("ID", "ID", None)
 
 
-def test_a_set_on_two_platforms_is_kept_once_with_both(bronze):
-    s = "ryser:b"
-    bronze.run("ryser", "Awakenings", "r1", [_set(s, 1)], [_track(s, 1, "T")])
-    bronze.run("ryser", "ADE", "r1", [_set(s, 1)], [_track(s, 1, "T")])
-    got = _by_id(build_payload(bronze.storage))[s]
-    assert got["platforms"] == ["ADE", "Awakenings"]
-    assert len(got["tracks"]) == 1
+def test_tracks_match_the_plays_behind_the_graph_edges():
+    payload = build_payload(LEGACY, "run1")
+    ours = sorted((t["title"], t["artist"]) for s in payload["sets"] for t in s["tracks"])
+    plays = sorted((p["track"], p["artist"]) for p in _play_records(LEGACY))
+    assert ours == plays
+    assert sum(s["track_count"] for s in payload["sets"]) == len(LEGACY)
 
 
-def test_uncommitted_runs_are_ignored_and_links_are_read(bronze):
-    s = "1001tracklists:c"
-    link = {"set_id": s, "link_type": "youtube", "media_id": "v", "url": None}
-    bronze.run("1001tracklists", "BoilerRoom", "r1", [_set(s, 1)], links=[link])
-    bronze.run("1001tracklists", "BoilerRoom", "r2", [_set(s, 5, "Aborted")], commit=False)
-    got = _by_id(build_payload(bronze.storage))[s]
-    assert got["title"] == "Set"
-    assert got["links"][0]["media_id"] == "v"
+def test_silver_from_bronze_uses_set_ids_and_carries_bronze_columns():
+    bronze = pd.DataFrame(
+        [
+            _row("Skream", "2020-01-01", 1, "T", ["A"], set_id="1001tracklists:a",
+                 set_url="https://example.test/a", site="1001tracklists",
+                 platforms="BoilerRoom|ADE", track_url="https://example.test/t", label_raw="L"),
+            _row("Skream", "2020-01-01", 1, "U", ["B"], set_id="1001tracklists:b"),
+        ]
+    )  # fmt: skip
+    sets = _by_id(build_payload(bronze, "run2"))
+    assert set(sets) == {"1001tracklists:a", "1001tracklists:b"}  # same DJ and day, two sets
+    a = sets["1001tracklists:a"]
+    assert a["set_url"] == "https://example.test/a"
+    assert a["platforms"] == ["ADE", "BoilerRoom"]
+    assert a["tracks"][0]["label"] == "L"
 
 
-def test_no_runs_is_an_error(bronze):
-    with pytest.raises(FileNotFoundError):
-        build_payload(bronze.storage)
-
-
-def test_publish_is_content_addressed_and_the_chat_can_read_it(bronze, tmp_path):
-    s = "1001tracklists:a"
-    bronze.run("1001tracklists", "BoilerRoom", "r1", [_set(s, 1)], [_track(s, 1, "T")])
-    gold = LocalStorage(tmp_path / "processed")
-    payload = build_payload(bronze.storage)
-    version, written = publish(payload, gold)
+def test_publish_is_content_addressed_and_the_chat_can_read_it(tmp_path):
+    gold = LocalStorage(tmp_path)
+    version, written = publish(build_payload(LEGACY, "run1"), gold)
     assert written
-    assert publish(build_payload(bronze.storage), gold) == (version, False)  # same bronze
+    assert publish(build_payload(LEGACY, "run1"), gold) == (version, False)  # same silver
 
     pointer = json.loads(gold.get(LATEST_KEY))
-    assert pointer["version"] == version
-    import gzip
-
     read = SetLists.from_payload(version, json.loads(gzip.decompress(gold.get(pointer["key"]))))
-    assert read.sets[s].set_date == date(2020, 1, 1)
-    assert read.tracklist(s)[0].title == "T"
+    assert read.silver_run_id == "run1"
+    assert read.sets["legacy:2020-01-01:Skream & Benga"].set_date == date(2020, 1, 1)
+    assert [s.set_id for s in read.sets_for_dj("skream")] == [
+        "legacy:2020-01-01:Skream & Benga",
+        "legacy:2015-05-05:Skream",
+    ]

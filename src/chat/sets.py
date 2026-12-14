@@ -1,12 +1,13 @@
 """The sets and their tracklists for the chat: the gold file ``src/export_chat_sets.py`` writes.
 
     gold/chat/sets.v1/latest.json        {"version", "key", "sha256"}
-    gold/chat/sets.v1/<version>.json.gz  {"schemaVersion": 1, "sets": [... each with "tracks"]}
+    gold/chat/sets.v1/<version>.json.gz  {"schemaVersion": 2, "silverRunId", "sets": [...]}
 
-Read from the private bucket on Lambda (``S3Storage``) or a local folder (``LocalStorage``,
-e.g. data/processed). Standard library only: no parquet reader in the Lambda bundle. While the
-Lambda stays warm the data is kept in memory; the pointer is re-read at most every ``ttl``
-seconds, and the data file only when the pointer moves.
+Built from the same silver run as the web graph, so every DJ and artist name here is a graph
+node id. Read from the private bucket on Lambda (``S3Storage``) or a local folder
+(``LocalStorage``, e.g. data/processed). Standard library only: no parquet reader in the Lambda
+bundle. While the Lambda stays warm the data is kept in memory; the pointer is re-read at most
+every ``ttl`` seconds, and the data file only when the pointer moves.
 """
 
 import gzip
@@ -22,52 +23,42 @@ from src.storage import Storage
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: built from silver (was bronze); silverRunId; per-track genre
 PREFIX = "gold/chat/sets.v1/"
 LATEST_KEY = PREFIX + "latest.json"
-REFRESH_TTL_SECONDS = 900.0  # scrapes land at most daily: a 15-minute check is plenty
-
-
-@dataclass(frozen=True, slots=True)
-class SetLink:
-    link_type: str  # youtube, soundcloud, mixcloud, apple_music, short_link, ...
-    media_id: str | None
-    url: str | None
+REFRESH_TTL_SECONDS = 900.0  # a new graph lands at most daily: a 15-minute check is plenty
 
 
 @dataclass(frozen=True, slots=True)
 class Track:
-    """One track in one set, as shown on the page ("ID" rows are unidentified)."""
+    """One track in one set ("ID" = unidentified, the tracklist convention)."""
 
-    position: int  # 1-based running order
-    text: str | None  # "Artists - Title (Remix)"
-    title: str | None
-    artist: str | None
+    position: int  # running order in the set
+    title: str
+    artist: str  # artist_names joined with " & ", or "ID"
+    artist_names: tuple[str, ...]  # graph node ids
+    remixers: tuple[str, ...]  # graph node ids
+    genre: str | None
+    # Only once silver is built from bronze (None / False before):
+    text: str | None  # "Artists - Title (Remix)" as shown on the page
     label: str | None
-    artist_names: tuple[str, ...]
-    artist_roles: tuple[str, ...]  # parallel to artist_names: artist, featured, remixer
-    remix_type: str | None
+    track_url: str | None
+    id_status: str | None  # identified, partial_id, full_id
     is_played_with: bool  # "w/": mixed over the previous track
     cue_seconds: int | None
-    id_status: str  # identified, partial_id, full_id
-    track_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class DjSet:
-    set_id: str  # "<site>:<site_set_id>", e.g. "1001tracklists:1qp11qkk"
-    site: str
-    platforms: tuple[str, ...]  # every platform of this site that lists it, e.g. BoilerRoom
-    set_url: str
-    title: str
-    dj_names: tuple[str, ...]
+    set_id: str  # bronze "<site>:<id>", or "legacy:<date>:<DJ>" for the legacy silver
+    dj_names: tuple[str, ...]  # graph node ids
     set_date: date | None
-    event: str | None
-    genres: tuple[str, ...]
-    duration: str | None
+    genres: tuple[str, ...]  # its tracks' genres, first seen first
     track_count: int
-    ided_count: int | None
-    links: tuple[SetLink, ...]
+    # Only once silver is built from bronze (None / empty before):
+    site: str | None
+    platforms: tuple[str, ...]
+    set_url: str | None
 
 
 @dataclass(frozen=True)
@@ -75,6 +66,7 @@ class SetLists:
     """One version of the gold file, read-only."""
 
     version: str
+    silver_run_id: str | None  # the silver run behind it (and behind the matching graph)
     sets: Mapping[str, DjSet]
     tracklists: Mapping[str, tuple[Track, ...]]  # set_id -> tracks in running order
     by_dj: Mapping[str, tuple[str, ...]]  # casefolded DJ name -> set ids, newest first
@@ -88,7 +80,9 @@ class SetLists:
     @classmethod
     def from_payload(cls, version: str, payload: dict) -> "SetLists":
         if payload.get("schemaVersion") != SCHEMA_VERSION:
-            raise ValueError(f"chat sets schema {payload.get('schemaVersion')}, expected 1")
+            raise ValueError(
+                f"chat sets schema {payload.get('schemaVersion')}, expected {SCHEMA_VERSION}"
+            )
         sets: dict[str, DjSet] = {}
         tracklists: dict[str, tuple[Track, ...]] = {}
         for s in payload["sets"]:
@@ -97,31 +91,32 @@ class SetLists:
                     **{
                         **t,
                         "artist_names": tuple(t["artist_names"]),
-                        "artist_roles": tuple(t["artist_roles"]),
+                        "remixers": tuple(t["remixers"]),
                     }
                 )
                 for t in s["tracks"]
             )
             sets[s["set_id"]] = DjSet(
                 set_id=s["set_id"],
+                dj_names=tuple(s["dj_names"]),
+                set_date=date.fromisoformat(s["set_date"]) if s["set_date"] else None,
+                genres=tuple(s["genres"]),
+                track_count=s["track_count"],
                 site=s["site"],
                 platforms=tuple(s["platforms"]),
                 set_url=s["set_url"],
-                title=s["title"],
-                dj_names=tuple(s["dj_names"]),
-                set_date=date.fromisoformat(s["set_date"]) if s["set_date"] else None,
-                event=s["event"],
-                genres=tuple(s["genres"]),
-                duration=s["duration"],
-                track_count=s["track_count"],
-                ided_count=s["ided_count"],
-                links=tuple(SetLink(**link) for link in s["links"]),
             )
         by_dj: dict[str, list[str]] = {}
         for s in sorted(sets.values(), key=lambda s: s.set_date or date.min, reverse=True):
             for name in dict.fromkeys(n.casefold() for n in s.dj_names):
                 by_dj.setdefault(name, []).append(s.set_id)
-        return cls(version, sets, tracklists, {k: tuple(v) for k, v in by_dj.items()})
+        return cls(
+            version=version,
+            silver_run_id=payload.get("silverRunId"),
+            sets=sets,
+            tracklists=tracklists,
+            by_dj={k: tuple(v) for k, v in by_dj.items()},
+        )
 
 
 class SetListsLoader:
@@ -171,5 +166,10 @@ class SetListsLoader:
         if hashlib.sha256(data).hexdigest() != pointer["sha256"]:
             raise ValueError(f"{pointer['key']} doesn't match the sha256 in latest.json")
         loaded = SetLists.from_payload(pointer["version"], json.loads(gzip.decompress(data)))
-        log.info("loaded set lists %s (%d sets)", loaded.version, len(loaded.sets))
+        log.info(
+            "loaded set lists %s from silver run=%s (%d sets)",
+            loaded.version,
+            loaded.silver_run_id,
+            len(loaded.sets),
+        )
         return loaded
