@@ -210,7 +210,7 @@ PATHS = ProjectPaths()
 def load_raw_tracklists(source: str | Path | None = None) -> pd.DataFrame:
     """Load scraped 1001tracklists set lists: the entry point of the analytics pipeline.
 
-    Scraping is a separate job (``src/data_crawlers``); analytics only reads its output. ``source``
+    Scraping is a separate job (``src/scrapers``); analytics only reads its output. ``source``
     is a local path or any URI pandas can read (e.g. ``s3://bucket/raw/sets.parquet`` with
     ``s3fs`` installed), so the scraper can move to a scheduled AWS job without changing callers.
     Defaults to ``PATHS.raw.tracklist_1001_set_lists``.
@@ -218,8 +218,9 @@ def load_raw_tracklists(source: str | Path | None = None) -> pd.DataFrame:
     source = PATHS.raw.tracklist_1001_set_lists if source is None else source
     if isinstance(source, Path) and not source.is_file():
         raise FileNotFoundError(
-            f"Raw tracklists not found at {source}. Run the scraper first: "
-            "uv run python -m src.data_crawlers.scrape_live_1001tracklist_data"
+            f"Raw tracklists not found at {source}. The scraper now writes bronze "
+            "(uv run python -m src.scrapers.cli run --platform BoilerRoom); "
+            "read it with: uv run python -m src.main --raw-source bronze"
         )
     if str(source).endswith(".parquet"):
         return pd.read_parquet(source)
