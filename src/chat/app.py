@@ -97,12 +97,12 @@ def create_app(
         return client_key(ip or "", origin_secret)
 
     @app.get("/healthz")
-    async def healthz():
+    async def healthz() -> dict[str, bool]:
         """The Lambda Web Adapter waits for this before passing on the first request."""
         return {"ok": True}
 
     @app.post("/api/v1/chat/feedback")
-    async def chat_feedback(request: Request):
+    async def chat_feedback(request: Request) -> Response:
         """Contract 6.5: 204, idempotent per messageId (a re-send replaces the rating)."""
         try:
             item = parse_feedback(await read_json(request))
@@ -122,7 +122,7 @@ def create_app(
         return Response(status_code=204)
 
     @app.post("/api/v1/chat")
-    async def chat(request: Request):
+    async def chat(request: Request) -> Response:
         try:
             turn = parse_turn(await read_json(request))
             if limits is not None:  # contract 6.6 #8: checked before the stream starts

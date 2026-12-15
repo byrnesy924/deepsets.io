@@ -35,7 +35,7 @@ Roughly, the user will give a query into the chat. Then:
 
 Adding a knowledge base --> artist Bios (Scraped from RA or BR or something...) etc.
 
-## Graph Chain-of-Thought (CoT) framework
+## Graph Chain-of-Thought (CoT) framework (Best in class for this)
 [https://github.com/PeterGriffinJin/Graph-CoT?googsrc=ai-uk](Graph CoT)
 Uses an iterative three step process to LLM answering.
 1. Reasoning: LLMs propose what conclusion we can make with the current information and what further information is needed from the graph;
@@ -45,6 +45,8 @@ Then ask at the end - is the answer ready?
 
 ## PathRAG
 [https://arxiv.org/abs/2502.14902](Path RAG paper)
+May be able to add a PathRAG tool ontop of Graph CoT tools.
+
 Makes searching the graph more efficient by using paths between points.
 Normal GraphRAG return all the nodes that are relevant, or the top k nodes and their adjacent nodes. This is more intillegent by thinking 'What is the most relevant path' - i.e. like ToG
 1. Get nodes
@@ -69,3 +71,36 @@ Breaking documents into chunks --> not really relevant unless we start consuming
 The other intellgient step compared to CoT is to evaluate what are the most promising reasoning paths
 i.e.: the goal of each thinking step is 'what is the most relevant connected graph'
 I proabably prefer the CoT framework --> we can use extra tools that are more graph relevant.
+
+# Architecture
+Our graph is a domain graph - real world entitied and the relationships between them.
+
+First idea:
+0. DBs:
+- Artist cards embedded offline with a description --> need a solution to build this from the set data
+    - Location and time of set, main genres played, associated artists based on tracks played, top BPM and other metadata, years they were active in the database
+    - Will need to come after metadata  
+    - Store the embeddings in a .npy file and metadata in a SQL database
+- Island cards embed descriptions of communities - as well as their ID, and nodes
+- Edges in SQL database
+- Sets in a SQL database
+
+1. First retrieval
+- basic LLM reads the user's query and context, then categories it into the following:
+    - Global query - asking about the graph in general
+    - Specific naming of an artist, song, genre, or date: Extract those key things to find, and find all edges and nodes that are relevant
+    - Use the 
+    - Local query with structured contraints - asking about a specific genre, a year, a location etc.
+
+Decides what inital tools to use:
+- Vector search (good for global) for relevant nodes
+- SQL queries for edges, nodes, sets
+
+2. Retrieve data and give to the LLM
+
+1.b Fuzzing technique: Use alias exact match first, then FTS5/BM25 or rapidfuzz on artist nodes
+
+
+# Build order
+1. Query on DB + Fuzzymatch entites extracted
+    - Haiku extracts genres, tracks, sets, platforms, artists from the user's query

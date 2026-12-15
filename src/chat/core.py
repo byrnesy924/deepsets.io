@@ -59,4 +59,5 @@ class ChatCore(Protocol):
         """An async generator of events for one turn. ``sets`` (the sets and their tracklists)
         is None when the sets file isn't configured or couldn't be read: answer from the graph
         alone."""
-        ...
+        
+        

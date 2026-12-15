@@ -27,8 +27,10 @@ import hmac
 import ipaddress
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import boto3
 
@@ -93,7 +95,14 @@ class DynamoLimits:
     Blocking (network calls): the app runs these in a worker thread.
     """
 
-    def __init__(self, table: str, settings: LimitSettings, *, client=None, clock=None):
+    def __init__(
+        self,
+        table: str,
+        settings: LimitSettings,
+        *,
+        client: Any | None = None,  # a boto3 DynamoDB client (tests pass a fake)
+        clock: Callable[[], datetime] | None = None,  # returns "now" (tests pass a fixed time)
+    ):
         self.table = table
         self.settings = settings
         self.client = client or boto3.client("dynamodb")
