@@ -210,6 +210,7 @@ class AnthropicCore:
 
         # Answer section
         yield events.Status("Thinking...")
+        yield events.Status("Selecting...")
         async for event in self.answerer.answer(turn, facts, off_topic=off_topic):
             if isinstance(event, events.Finish):  # the turn's usage: triage + answer
                 event = replace(event, usage=add_usage(usage, event.usage))
