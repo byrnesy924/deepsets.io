@@ -76,6 +76,8 @@ def build_payload(df: pd.DataFrame, silver_run_id: str | None) -> dict:
         tracks, djs, genres = [], {}, {}
         for i, (_, row) in enumerate(rows.iterrows(), start=1):
             djs.update(dict.fromkeys(_names(row, dj_cols)))
+            # TODO: enriched sets should carry genre information (DiscogsGenres / ArtistGenre,
+            # graph_schema.md) so more tracks have a genre; today only the scraped label.
             genre = _value(row["Genre"]) if "Genre" in row.index else None
             if genre is not None:
                 genres[str(genre)] = None

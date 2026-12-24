@@ -38,6 +38,8 @@ class Track:
     artist: str  # artist_names joined with " & ", or "ID"
     artist_names: tuple[str, ...]  # graph node ids
     remixers: tuple[str, ...]  # graph node ids
+    # TODO: scraped label only (about a third of tracks). Enriched sets should add Discogs/Spotify
+    # genres (graph_schema.md: genre enrichment) so genre_search covers every track.
     genre: str | None
     # Only once silver is built from bronze (None / False before):
     text: str | None  # "Artists - Title (Remix)" as shown on the page
@@ -53,6 +55,7 @@ class DjSet:
     set_id: str  # bronze "<site>:<id>", or "legacy:<date>:<DJ>" for the legacy silver
     dj_names: tuple[str, ...]  # graph node ids
     set_date: date | None
+    # TODO: enriched sets should fill this from enriched genres too, not just scraped labels.
     genres: tuple[str, ...]  # its tracks' genres, first seen first
     track_count: int
     # Only once silver is built from bronze (None / empty before):

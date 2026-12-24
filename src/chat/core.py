@@ -88,6 +88,7 @@ class ChatCore(Protocol):
 
 
 MAX_STEPS = 5  # the triage prompt asks for at most 5; enforced here too
+MAX_EXTRA_STEPS = 3  # what the assessment may add after the first round (one round only)
 
 
 def _summarise(result: dict) -> str:
@@ -101,14 +102,46 @@ def _summarise(result: dict) -> str:
 
 
 class AnthropicCore:
-    """The real core: a triage agent plans the retrieval, then an answer agent streams the
-    reply from what the plan's steps looked up (agent_tools.py: plain lookups, no LLM)."""
+    """The real core: a triage agent plans the retrieval, the plan's steps look it up
+    (agent_tools.py: plain lookups, no LLM), an assessment agent checks it is enough (and may
+    add up to 3 more steps, once), then an answer agent streams the reply."""
 
     def __init__(self):
-        from src.chat.agents import AnswerAgent, TriageAgent  # agents.py imports this module
+        from src.chat.agents import (  # agents.py imports this module
+            AnswerAgent,
+            AssessmentAgent,
+            TriageAgent,
+        )
 
         self.triage = TriageAgent()
+        self.assessor = AssessmentAgent()
         self.answerer = AnswerAgent()
+
+    async def _run_steps(
+        self, tools: AgentTools, steps: list, facts: list[dict], first_index: int = 0
+    ) -> AsyncIterator[CoreEvent]:
+        """Run retrieval steps, yielding a Tool start/end event for each; results go to ``facts``.
+        A failing step is logged and skipped. ``first_index`` keeps call ids unique per round."""
+        for i, step in enumerate(steps, start=first_index):
+            call_id = f"step-{i}"
+            inputs = step.model_dump(exclude={"tool"})
+            yield events.Tool(call_id=call_id, name=step.tool, phase="start", input=inputs)
+            started = time.perf_counter()
+            try:
+                result = await asyncio.to_thread(tools.run, step)  # first call builds indexes
+                ok, summary = True, _summarise(result)
+                facts.append({"tool": step.tool, "input": inputs, "result": result})
+            except Exception:
+                log.exception("retrieval step %s failed", step.tool)
+                ok, summary = False, "failed"
+            yield events.Tool(
+                call_id=call_id,
+                name=step.tool,
+                phase="end",
+                ok=ok,
+                ms=round((time.perf_counter() - started) * 1000),
+                summary=summary,
+            )
 
     async def answer(
         self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
@@ -139,25 +172,40 @@ class AnthropicCore:
         if plan.steps:
             yield events.Status("Searching the graph for answers...")
             tools = AgentTools(graph, sets)
-            for i, step in enumerate(plan.steps[:MAX_STEPS]):
-                call_id = f"step-{i}"
-                inputs = step.model_dump(exclude={"tool"})
-                yield events.Tool(call_id=call_id, name=step.tool, phase="start", input=inputs)
-                started = time.perf_counter()
-                try:
-                    result = await asyncio.to_thread(tools.run, step)  # first call builds indexes
-                    ok, summary = True, _summarise(result)
-                    facts.append({"tool": step.tool, "input": inputs, "result": result})
-                except Exception:
-                    log.exception("retrieval step %s failed", step.tool)
-                    ok, summary = False, "failed"
+            async for event in self._run_steps(tools, plan.steps[:MAX_STEPS], facts):
+                yield event
+
+            # Assessment: enough to answer? If not, a few more steps (once), and prune the noise
+            yield events.Status("Checking what was found...")
+            yield events.Tool(call_id="assess", name="assess", phase="start")
+            started = time.perf_counter()
+            try:
+                verdict, assess_usage = await self.assessor.assess(turn, facts)
+                usage = add_usage(usage, assess_usage)
+                dropped = {i for i in verdict.drop if 0 <= i < len(facts)}
+                facts[:] = [f for i, f in enumerate(facts) if i not in dropped]
+                extra = verdict.extra_steps[:MAX_EXTRA_STEPS] if not verdict.enough else []
                 yield events.Tool(
-                    call_id=call_id,
-                    name=step.tool,
+                    call_id="assess",
+                    name="assess",
                     phase="end",
-                    ok=ok,
+                    ok=True,
                     ms=round((time.perf_counter() - started) * 1000),
-                    summary=summary,
+                    summary=f"{'enough' if verdict.enough else 'needs more'}: {verdict.reason} "
+                    f"(dropped {len(dropped)}, extra steps {len(extra)})",
+                )
+                if extra:
+                    async for event in self._run_steps(tools, extra, facts, first_index=100):
+                        yield event
+            except Exception:  # assessment is an optimisation: never fail the turn over it
+                log.exception("assessment failed; answering with what was retrieved")
+                yield events.Tool(
+                    call_id="assess",
+                    name="assess",
+                    phase="end",
+                    ok=False,
+                    ms=round((time.perf_counter() - started) * 1000),
+                    summary="failed",
                 )
 
         # Answer section
