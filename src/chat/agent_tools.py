@@ -9,8 +9,8 @@ The tool names match the retrieval steps in agents.py (``RetrievalStep``). Wirin
 TriagePlan's steps through ``AgentTools.run``) is not done yet.
 
 Implemented: exact_artist_retrieval, get_neighbours, get_island, get_sets, shortest_path,
-genre_search, run. Not yet: vector_search_artists, vector_search_only_djs (skeletons),
-graph_overview.
+genre_search, graph_overview, run. Not yet: vector_search_artists, vector_search_only_djs
+(skeletons).
 
 Edge direction (graph contract): ``played``/``remixed`` run source -> target, where the source is
 the DJ who played (or remixed) a track by the target. ``collab``/``b2b`` are undirected.
@@ -29,6 +29,7 @@ from src.chat.agents import (
     GetIsland,
     GetNeighbours,
     GetSets,
+    GraphOverview,
     RetrievalStep,
     ShortestPath,
     VectorSearchArtists,
@@ -44,6 +45,9 @@ MAX_ISLAND_MEMBERS = 25
 MAX_SETS = 10
 MAX_TRACKS_PER_SET = 40
 MAX_GENRE_RESULTS = 10
+MAX_OVERVIEW_ISLANDS = 5
+MAX_OVERVIEW_MEMBERS = 5
+MAX_OVERVIEW_ARTISTS = 10
 FUZZY_MIN_SCORE = 80  # rapidfuzz 0-100; below this a name is "no match"
 
 UNDIRECTED_TYPES = frozenset({"collab", "b2b"})
@@ -418,11 +422,55 @@ class AgentTools:
             result["note"] = f"No Boiler Room sets found for {result['dj']['label']}."
         return result
 
-    def graph_overview(
-        self,
-    ):
-        """TODO"""
-        raise NotImplementedError
+    def graph_overview(self) -> dict[str, Any]:
+        """The graph as a whole: its size, edge types, biggest islands and most connected artists.
+
+        Returns: {"graph_version", "artists", "links", "link_types": {type: count}, "islands":
+                  count, "biggest_islands": [{"island", "size", "top_members": [{id, label}]}],
+                  "most_connected": [{id, label, degree, island}], "sets"?: {"count", "first",
+                  "last"}}. ``degree`` is the weighted degree from the graph file.
+        """
+        graph = self.graph
+        by_degree = sorted(
+            graph.nodes, key=lambda n: graph.nodes[n].get("degree") or 0, reverse=True
+        )
+        biggest = sorted(graph.islands.items(), key=lambda kv: len(kv[1]), reverse=True)
+        result: dict[str, Any] = {
+            "graph_version": graph.graph_version,
+            "artists": len(graph.nodes),
+            "links": len(graph.edges),
+            "link_types": dict(Counter(e["type"] for e in graph.edges).most_common()),
+            "islands": len(graph.islands),
+            "biggest_islands": [
+                {
+                    "island": key,
+                    "size": len(members),
+                    "top_members": [
+                        self._node_ref(m)
+                        for m in sorted(
+                            members, key=lambda n: graph.nodes[n].get("degree") or 0, reverse=True
+                        )[:MAX_OVERVIEW_MEMBERS]
+                    ],
+                }
+                for key, members in biggest[:MAX_OVERVIEW_ISLANDS]
+            ],
+            "most_connected": [
+                {
+                    **self._node_ref(n),
+                    "degree": graph.nodes[n].get("degree"),
+                    "island": graph.nodes[n].get("community"),
+                }
+                for n in by_degree[:MAX_OVERVIEW_ARTISTS]
+            ],
+        }
+        if self.sets is not None:
+            dates = [s.set_date for s in self.sets.sets.values() if s.set_date]
+            result["sets"] = {
+                "count": len(self.sets.sets),
+                "first": min(dates).isoformat() if dates else None,
+                "last": max(dates).isoformat() if dates else None,
+            }
+        return result
 
     # ---- helpers ---------------------------------------------------------------------------
 
@@ -482,5 +530,6 @@ _DISPATCH: dict[type, Callable[[AgentTools, Any], dict[str, Any]]] = {
     GetIsland: lambda t, s: t.get_island(s.artist),
     ShortestPath: lambda t, s: t.shortest_path(s.from_artist, s.to_artist),
     GenreSearch: lambda t, s: t.genre_search(s.genre, s.year_from, s.year_to),
+    GraphOverview: lambda t, s: t.graph_overview(),
     GetSets: lambda t, s: t.get_sets(s.dj, s.with_tracklists),
 }

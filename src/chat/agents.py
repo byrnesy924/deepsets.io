@@ -96,10 +96,10 @@ class GraphOverview(BaseModel):
     tool: Literal["graph_overview"]
 
 
+# TODO: add VectorSearchArtists and VectorSearchOnlyDjs back to this union once built
+# (agent_tools.py). Until then the triage and assessment agents can't plan them.
 RetrievalStep = (
     ExactArtistRetrieval
-    | VectorSearchArtists
-    | VectorSearchOnlyDjs
     | GetNeighbours
     | ShortestPath
     | GetIsland
