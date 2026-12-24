@@ -81,10 +81,20 @@ class Triaged:
 CoreEvent = Status | Delta | Tool | Focus | Suggestions | Triaged | Finish
 
 
+# The model can't be used until the owner acts: credit used up, or the key rejected. The contract
+# has no "chat is down" code, so this reuses `over_budget` ("chat is resting"): the front end
+# already shows it without a Retry button. TODO: a dedicated `unavailable` code (contract change).
+UNAVAILABLE = "over_budget"
+
+
 class CoreError(Exception):
     """A core failure with a contract error code; any other exception becomes `internal`."""
 
-    def __init__(self, message: str, code: Literal["upstream", "internal"] = "upstream"):
+    def __init__(
+        self,
+        message: str,
+        code: Literal["upstream", "internal", "over_budget"] = "upstream",
+    ):
         super().__init__(message)
         self.code = code
 

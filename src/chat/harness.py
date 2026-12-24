@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from src.chat.core import ChatCore, ChatTurn
 from src.chat.events import (
     PING,
+    UNAVAILABLE,
     CoreError,
     Delta,
     Finish,
@@ -53,6 +54,9 @@ class _Failed:
 
 
 def _error_event(error: BaseException) -> str:
+    if isinstance(error, CoreError) and error.code == UNAVAILABLE:
+        # No detail: the cause (credit, key) is for the owner's logs and alarm, not the visitor.
+        return sse("error", {"code": UNAVAILABLE, "message": "The chat is currently unavailable."})
     if isinstance(error, CoreError):
         code, message = error.code, "The model didn't answer."
     else:

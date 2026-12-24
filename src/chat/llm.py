@@ -53,6 +53,15 @@ class AgentConfig:
     effort: Effort = "low"  # how hard the model thinks; the main cost/quality dial
 
 
+def is_unavailable(exc: Exception) -> bool:
+    """True when retrying won't help until the owner acts: the credit balance is used up (the API
+    answers 400 "credit balance is too low"), or the key is rejected (401/403). Rate limits and
+    overload (429/529) are not: they pass, so they stay `upstream` and the visitor can retry."""
+    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return True
+    return isinstance(exc, anthropic.BadRequestError) and "credit balance" in str(exc).lower()
+
+
 def usage_of(usage: Any) -> events.Usage:
     return events.Usage(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens)
 
@@ -90,7 +99,8 @@ class Agent:
         }
 
     def _error(self, exc: Exception) -> events.CoreError:
-        return events.CoreError(f"{self.config.name}: {exc}")
+        code = events.UNAVAILABLE if is_unavailable(exc) else "upstream"
+        return events.CoreError(f"{self.config.name}: {exc}", code)
 
     async def _stream(
         self, messages: Iterable[MessageParam], **overrides: Any
