@@ -16,8 +16,11 @@ export function Legend({ graph, palette }: Props) {
   );
 
   return (
-    <details className="group absolute bottom-3 left-15 max-h-[calc(100%-5rem)] w-64 overflow-y-auto rounded-lg border border-border bg-surface/95 text-xs shadow-lg backdrop-blur">
-      <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 font-medium select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
+    // Grows upwards from the bottom, so it is capped to stop short of the search / Ask / Explore
+    // stack at the top left (11rem is that stack plus a gap): otherwise its toggle ends up under
+    // those buttons and it can't be closed. On phones it is also kept to half the map's height.
+    <details className="group absolute bottom-3 left-15 max-h-[calc(100%-11rem)] w-64 max-w-[calc(100%-4.5rem)] overflow-y-auto rounded-lg border border-border bg-surface/95 text-xs shadow-lg backdrop-blur max-sm:max-h-[min(50%,calc(100%-11rem))]">
+      <summary className="sticky top-0 flex cursor-pointer list-none items-center justify-between bg-surface px-3 py-2.5 font-medium select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
         Legend
         <svg
           aria-hidden
