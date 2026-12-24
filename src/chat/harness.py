@@ -61,7 +61,7 @@ def _error_event(error: BaseException) -> str:
         code, message = error.code, "The model didn't answer."
     else:
         code, message = "internal", "Something went wrong."
-    return sse("error", {"code": code, "message": message + str(error)})
+    return sse("error", {"code": code, "message": message})
 
 
 async def run_turn(
