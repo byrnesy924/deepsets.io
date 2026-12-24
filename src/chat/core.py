@@ -13,6 +13,7 @@ Rules for an implementation:
   harness closes the generator and ``finally`` runs (contract 6.6 #7).
 """
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -20,6 +21,7 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from src.chat import events
+from src.chat.agent_tools import AgentTools
 from src.chat.events import CoreEvent
 from src.chat.graph import ChatGraph
 from src.chat.llm import add_usage
@@ -68,10 +70,22 @@ class ChatCore(Protocol):
         ...
 
 
+MAX_STEPS = 5  # the triage prompt asks for at most 5; enforced here too
+
+
+def _summarise(result: dict) -> str:
+    """One line for the debug panel: the tool's note, else the size of its first list."""
+    if note := result.get("note"):
+        return str(note)
+    for key, value in result.items():
+        if isinstance(value, list):
+            return f"{len(value)} {key}"
+    return "ok"
+
+
 class AnthropicCore:
     """The real core: a triage agent plans the retrieval, then an answer agent streams the
-    reply. The plan's steps aren't executed yet (graph/sets unused): it shows in the debug
-    panel only."""
+    reply from what the plan's steps looked up (agent_tools.py: plain lookups, no LLM)."""
 
     def __init__(self):
         from src.chat.agents import AnswerAgent, TriageAgent  # agents.py imports this module
@@ -82,7 +96,7 @@ class AnthropicCore:
     async def answer(
         self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
     ) -> AsyncIterator[CoreEvent]:
-        
+
         yield events.Status("Reading your question...")
 
         # Triage step - categorise query into global, entity, constrained, off_topic
@@ -101,13 +115,35 @@ class AnthropicCore:
         )
         log.info("triage plan: %s", plan.model_dump_json())
 
-        yield events.Status("Searching the graph for answers...")
-        # TODO RAG step based on categorisation
-        # Search
+        # Retrieval: run the plan's steps in order against the in-memory graph and sets
+        facts: list[dict] = []
+        if plan.steps:
+            yield events.Status("Searching the graph for answers...")
+            tools = AgentTools(graph, sets)
+            for i, step in enumerate(plan.steps[:MAX_STEPS]):
+                call_id = f"step-{i}"
+                inputs = step.model_dump(exclude={"tool"})
+                yield events.Tool(call_id=call_id, name=step.tool, phase="start", input=inputs)
+                started = time.perf_counter()
+                try:
+                    result = await asyncio.to_thread(tools.run, step)  # first call builds indexes
+                    ok, summary = True, _summarise(result)
+                    facts.append({"tool": step.tool, "input": inputs, "result": result})
+                except Exception:
+                    log.exception("retrieval step %s failed", step.tool)
+                    ok, summary = False, "failed"
+                yield events.Tool(
+                    call_id=call_id,
+                    name=step.tool,
+                    phase="end",
+                    ok=ok,
+                    ms=round((time.perf_counter() - started) * 1000),
+                    summary=summary,
+                )
 
         # Answer section
         yield events.Status("Thinking...")
-        async for event in self.answerer.answer(turn):
+        async for event in self.answerer.answer(turn, facts):
             if isinstance(event, events.Finish):  # the turn's usage: triage + answer
                 event = replace(event, usage=add_usage(usage, event.usage))
             yield event
