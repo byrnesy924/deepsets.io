@@ -68,7 +68,14 @@ data "aws_iam_policy_document" "chat" {
     actions   = ["s3:GetObject"]
     resources = ["arn:aws:s3:::${local.private_bucket}/gold/chat/*"]
   }
-  # No LLM access yet: the AI-engineering feature adds an LLM-key parameter or a Bedrock action.
+  statement {
+    sid     = "InvokeHaiku" # must stay inside the boundary (infra/account/github_chat_deployer.tf)
+    actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = [
+      "arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-haiku-*",
+      "arn:aws:bedrock:${local.region}:${data.aws_caller_identity.current.account_id}:inference-profile/eu.anthropic.claude-haiku-*",
+    ]
+  }
 }
 
 resource "aws_iam_role_policy" "chat" {

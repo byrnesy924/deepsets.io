@@ -65,7 +65,7 @@ variable "max_concurrency" {
 
 variable "chat_core" {
   type        = string
-  default     = "src.chat.dummy_core:DummyCore"
+  default     = "src.chat.core:AnthropicCore"
   description = "module:Class of the chat core (the dummy until the AI-engineering feature)."
 }
 

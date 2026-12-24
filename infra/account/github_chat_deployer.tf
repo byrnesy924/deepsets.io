@@ -53,8 +53,16 @@ data "aws_iam_policy_document" "chat_boundary" {
     actions   = ["s3:GetObject"]
     resources = [local.chat_sets_arn]
   }
-  # The AI-engineering feature adds its LLM access here (an LLM-key parameter or a Bedrock
-  # action), deliberately, before the chat role's own policy can use it.
+  statement {
+    # Haiku only, via the EU cross-region inference profile. The profile fans out to several EU
+    # regions, so the underlying foundation-model ARN needs a region wildcard.
+    sid     = "InvokeHaiku"
+    actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = [
+      "arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-haiku-*",
+      "arn:aws:bedrock:${local.region}:${local.account_id}:inference-profile/eu.anthropic.claude-haiku-*",
+    ]
+  }
 }
 
 resource "aws_iam_policy" "chat_boundary" {
