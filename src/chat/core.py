@@ -13,13 +13,19 @@ Rules for an implementation:
   harness closes the generator and ``finally`` runs (contract 6.6 #7).
 """
 
+import logging
+import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
+from src.chat import events
 from src.chat.events import CoreEvent
 from src.chat.graph import ChatGraph
+from src.chat.llm import add_usage
 from src.chat.sets import SetLists
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -59,5 +65,49 @@ class ChatCore(Protocol):
         """An async generator of events for one turn. ``sets`` (the sets and their tracklists)
         is None when the sets file isn't configured or couldn't be read: answer from the graph
         alone."""
+        ...
+
+
+class AnthropicCore:
+    """The real core: a triage agent plans the retrieval, then an answer agent streams the
+    reply. The plan's steps aren't executed yet (graph/sets unused): it shows in the debug
+    panel only."""
+
+    def __init__(self):
+        from src.chat.agents import AnswerAgent, TriageAgent  # agents.py imports this module
+
+        self.triage = TriageAgent()
+        self.answerer = AnswerAgent()
+
+    async def answer(
+        self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
+    ) -> AsyncIterator[CoreEvent]:
         
-        
+        yield events.Status("Reading your question...")
+
+        # Triage step - categorise query into global, entity, constrained, off_topic
+        yield events.Tool(call_id="triage", name="triage", phase="start")
+        started = time.perf_counter()
+        plan, usage = await self.triage.plan(turn)
+        steps_string = ", ".join(step.tool for step in plan.steps) or "none"
+        # Consider not showing this step to the front end
+        yield events.Tool(
+            call_id="triage",
+            name="triage",
+            phase="end",
+            ok=True,
+            ms=round((time.perf_counter() - started) * 1000),
+            summary=f"{plan.query_type}; steps: {steps_string}. {plan.rationale}",
+        )
+        log.info("triage plan: %s", plan.model_dump_json())
+
+        yield events.Status("Searching the graph for answers...")
+        # TODO RAG step based on categorisation
+        # Search
+
+        # Answer section
+        yield events.Status("Thinking...")
+        async for event in self.answerer.answer(turn):
+            if isinstance(event, events.Finish):  # the turn's usage: triage + answer
+                event = replace(event, usage=add_usage(usage, event.usage))
+            yield event

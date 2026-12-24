@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 SECRET_HEADER = "x-origin-secret"
 MAX_BODY_BYTES = 64_000  # 16,000 characters of messages, UTF-8, plus JSON: generous
-DEFAULT_CORE = "src.chat.dummy_core:DummyCore"
+DEFAULT_CORE = "src.chat.core:AnthropicCore"
 
 
 CLIENT_IP_HEADER = "x-client-ip"  # set by the Worker from CF-Connecting-IP
