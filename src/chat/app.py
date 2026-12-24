@@ -20,17 +20,25 @@ import json
 import logging
 import os
 import secrets
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from src.chat.core import ChatCore
+from src.chat.core import ChatCore, OffTopicStanding
 from src.chat.events import Usage
 from src.chat.feedback import DynamoFeedback, parse_feedback
 from src.chat.graph import DEFAULT_BASE_URL, GraphLoader
 from src.chat.harness import PING_SECONDS, run_turn
-from src.chat.limits import DynamoLimits, LimitSettings, client_key
+from src.chat.limits import (
+    DynamoLimits,
+    DynamoStrikes,
+    LimitSettings,
+    MemoryStrikes,
+    OffTopicStrikes,
+    client_key,
+)
 from src.chat.request import RequestError, parse_turn
 from src.chat.sets import SetListsLoader
 from src.chat.telemetry import TurnSummary, print_turn
@@ -58,10 +66,12 @@ def create_app(
     limits: DynamoLimits | None = None,
     feedback: DynamoFeedback | None = None,
     set_lists: SetListsLoader | None = None,
+    strikes: OffTopicStrikes | None = None,
     ping_seconds: float = PING_SECONDS,
 ) -> FastAPI:
     """``limits=None`` / ``feedback=None``: no rate limits or spend cap, feedback only logged
-    (local development only). ``set_lists=None``: the core gets the graph only."""
+    (local development only). ``set_lists=None``: the core gets the graph only.
+    ``strikes=None``: the off-topic lockout is off."""
     if not origin_secret:
         raise ValueError("origin_secret must be set: without it anyone could call the API")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -78,6 +88,17 @@ def create_app(
         """One EMF line per turn (5.1), priced like the spend cap prices it."""
         cost = prices.cost_usd_micros(summary.usage) if summary.usage else 0
         print_turn(summary, cost)
+
+    def strike_recorder(client: str):
+        async def on_triage(query_type: str) -> None:
+            if query_type != "off_topic":
+                return
+            try:
+                await asyncio.to_thread(strikes.record, client)
+            except Exception:  # the turn goes on; a missed strike only under-counts
+                log.exception("couldn't record an off-topic strike")
+
+        return on_triage
 
     async def read_json(request: Request) -> object:
         """The checks every endpoint shares: the Worker's secret, size, JSON. Raises."""
@@ -125,9 +146,15 @@ def create_app(
     async def chat(request: Request) -> Response:
         try:
             turn = parse_turn(await read_json(request))
+            client = visitor(request)
             if limits is not None:  # contract 6.6 #8: checked before the stream starts
                 await asyncio.to_thread(limits.check_budget)
-                await asyncio.to_thread(limits.count_question, visitor(request))
+            if strikes is not None:  # before count_question: a locked-out visitor uses none up
+                used = await asyncio.to_thread(strikes.check, client)
+                standing = OffTopicStanding(used, strikes.limit, strikes.hours)
+                turn = replace(turn, off_topic=standing)
+            if limits is not None:
+                await asyncio.to_thread(limits.count_question, client)
         except RequestError as err:
             return _error(err)
         try:
@@ -149,6 +176,7 @@ def create_app(
                 sets=sets,
                 ping_seconds=ping_seconds,
                 on_usage=record_usage if limits is not None else None,
+                on_triage=strike_recorder(client) if strikes is not None else None,
                 on_turn=log_turn,
             ),
             media_type="text/event-stream",
@@ -196,16 +224,25 @@ def create_default_app() -> FastAPI:
     """The app as deployed, configured by environment variables: CHAT_ORIGIN_SECRET or
     CHAT_ORIGIN_SECRET_PARAM (one is required), CHAT_TABLE (unset: no limits, local development
     only), CHAT_GRAPH_BASE_URL, CHAT_SETS_BUCKET or CHAT_SETS_DIR, CHAT_CORE, and the limits
-    in src/chat/limits.py."""
+    in src/chat/limits.py (CHAT_OFF_TOPIC_LOCKOUT is the off-topic lockout's toggle)."""
     logging.basicConfig(level=logging.INFO)
     table = os.environ.get("CHAT_TABLE")
     if not table:
         log.warning("CHAT_TABLE not set: rate limits and the spend cap are OFF (local only)")
+    settings = LimitSettings.from_env()
+    strikes: OffTopicStrikes | None = None
+    if settings.off_topic_lockout:
+        # TODO(remove): MemoryStrikes is for local testing only (no table); drop this branch
+        # when MemoryStrikes goes.
+        strikes = DynamoStrikes(table, settings) if table else MemoryStrikes(settings)
+        log.info("off-topic lockout ON: %s strikes, %s h", settings.off_topic_limit,
+                 settings.lockout_hours)  # fmt: skip
     return create_app(
         load_core(os.environ.get("CHAT_CORE", DEFAULT_CORE)),
         GraphLoader(os.environ.get("CHAT_GRAPH_BASE_URL", DEFAULT_BASE_URL)),
         origin_secret=origin_secret_from_env(),
-        limits=DynamoLimits(table, LimitSettings.from_env()) if table else None,
+        limits=DynamoLimits(table, settings) if table else None,
         feedback=DynamoFeedback(table) if table else None,
         set_lists=set_lists_from_env(),
+        strikes=strikes,
     )

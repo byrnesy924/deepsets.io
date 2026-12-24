@@ -16,8 +16,10 @@ Fill them with ``uv run python -m src.publish_graph publish`` and
 ``uv run python -m src.export_chat_sets``. ``--graph live`` reads the live site's graph instead.
 
 Not like Lambda: no DynamoDB (rate limits, spend cap and feedback storage are off; set
-CHAT_TABLE to use the real table), no Lambda Web Adapter in front (it only passes HTTP through),
-and your Python version: ``uv run --python 3.13 ...`` matches the runtime.
+CHAT_TABLE to use the real table; CHAT_OFF_TOPIC_LOCKOUT=on keeps off-topic strikes in memory
+until the server restarts, e.g. with CHAT_OFF_TOPIC_LIMIT=1 to try it fast), no Lambda Web
+Adapter in front (it only passes HTTP through), and your Python version:
+``uv run --python 3.13 ...`` matches the runtime.
 """
 
 import argparse

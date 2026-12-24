@@ -4,8 +4,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.chat.app import MAX_BODY_BYTES, create_app
-from src.chat.events import Delta, Finish, Status, Usage
-from src.chat.limits import LimitSettings, client_key
+from src.chat.events import Delta, Finish, Status, Triaged, Usage
+from src.chat.limits import LimitSettings, MemoryStrikes, client_key
 from src.chat.request import RequestError
 from tests.chat_helpers import ScriptedCore, events, sample_graph
 
@@ -138,3 +138,52 @@ def test_each_turn_prints_one_emf_line(capsys):
 def test_an_empty_secret_is_refused_at_startup():
     with pytest.raises(ValueError):
         create_app(ScriptedCore(), StaticGraphs(), origin_secret="")
+
+
+class TriagedCore:
+    """Classifies every question as ``query_type`` and keeps the standing each turn got."""
+
+    def __init__(self, query_type):
+        self.query_type, self.standings = query_type, []
+
+    async def answer(self, turn, graph, sets=None):
+        self.standings.append(turn.off_topic)
+        yield Triaged(self.query_type)
+        yield Finish()
+
+
+def strikes_client(core, strikes=None, limits=None) -> TestClient:
+    return TestClient(create_app(core, StaticGraphs(), origin_secret=SECRET, limits=limits,
+                                 strikes=strikes))  # fmt: skip
+
+
+def test_three_off_topic_questions_lock_the_visitor_out():
+    core, limits = TriagedCore("off_topic"), FakeLimits()
+    c = strikes_client(core, MemoryStrikes(LimitSettings()), limits)
+    for _ in range(3):
+        assert post(c, BODY).status_code == 200
+    assert [s.remaining_after_this for s in core.standings] == [2, 1, 0]  # the warning's count
+
+    response = post(c, BODY)
+    assert (response.status_code, response.json()["error"]["code"]) == (403, "locked_out")
+    assert response.headers["retry-after"] == str(24 * 3600)
+    assert len(limits.clients) == 3  # a locked-out visitor's refusals use up no questions
+
+
+def test_on_topic_questions_are_not_strikes_and_do_not_reset_them():
+    strikes = MemoryStrikes(LimitSettings())
+    off, on = (
+        strikes_client(TriagedCore("off_topic"), strikes),
+        strikes_client(TriagedCore("entity"), strikes),
+    )
+    post(off, BODY)
+    post(on, BODY)
+    post(off, BODY)
+    assert strikes.check(client_key("testclient", SECRET)) == 2
+
+
+def test_lockout_off_means_no_standing_and_no_lockout():
+    core = TriagedCore("off_topic")
+    c = strikes_client(core)
+    assert all(post(c, BODY).status_code == 200 for _ in range(4))
+    assert core.standings == [None] * 4

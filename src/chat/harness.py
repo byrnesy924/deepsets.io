@@ -27,6 +27,7 @@ from src.chat.events import (
     Delta,
     Finish,
     Focus,
+    Triaged,
     Usage,
     sse,
     to_wire,
@@ -67,9 +68,11 @@ async def run_turn(
     sets: SetLists | None = None,
     ping_seconds: float = PING_SECONDS,
     on_usage: Callable[[Usage], None | Awaitable[None]] | None = None,
+    on_triage: Callable[[str], None | Awaitable[None]] | None = None,
     on_turn: Callable[[TurnSummary], None] | None = None,
 ) -> AsyncIterator[str]:
-    """The SSE text of one turn, event by event. ``on_turn`` gets a summary when the turn ends,
+    """The SSE text of one turn, event by event. ``on_triage`` gets the triage agent's
+    query_type (never sent to the client). ``on_turn`` gets a summary when the turn ends,
     however it ends (done, error, or the visitor leaving): the per-turn log line (5.1)."""
     started = time.monotonic()
     summary: dict = {"outcome": "cancelled"}  # until proven otherwise
@@ -108,7 +111,12 @@ async def run_turn(
                 yield PING
                 continue
 
-            if isinstance(item, Delta):
+            if isinstance(item, Triaged):
+                if on_triage is not None:  # awaited now: Lambda may freeze after the response
+                    recorded = on_triage(item.query_type)
+                    if inspect.isawaitable(recorded):
+                        await recorded
+            elif isinstance(item, Delta):
                 if text := guard.feed(item.text):
                     yield sse("delta", {"text": text})
             elif isinstance(item, Focus):

@@ -5,7 +5,13 @@ import pytest
 from moto import mock_aws
 
 from src.chat.events import Usage
-from src.chat.limits import DynamoLimits, LimitSettings, client_key
+from src.chat.limits import (
+    DynamoLimits,
+    DynamoStrikes,
+    LimitSettings,
+    MemoryStrikes,
+    client_key,
+)
 from src.chat.request import RequestError
 
 TABLE = "deepsets-chat"
@@ -119,3 +125,52 @@ def test_ipv6_visitors_are_one_client_per_64():
     same_network = client_key("2001:db8:1:2::a", "s"), client_key("2001:db8:1:2:ffff::1", "s")
     assert same_network[0] == same_network[1]
     assert client_key("2001:db8:1:3::a", "s") != same_network[0]
+
+
+# --- off-topic lockout -------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["dynamo", "memory"])
+def strikes(request, clock):
+    """Both stores must behave the same (MemoryStrikes stands in for Dynamo locally)."""
+    if request.param == "memory":
+        return MemoryStrikes(LimitSettings(), clock=clock)
+    dynamodb = request.getfixturevalue("dynamodb")
+    return DynamoStrikes(TABLE, LimitSettings(), client=dynamodb, clock=clock)
+
+
+def test_three_strikes_lock_the_visitor_out_for_24_hours(strikes, clock):
+    for expected in range(3):
+        assert strikes.check("visitor") == expected
+        strikes.record("visitor")
+    with pytest.raises(RequestError) as err:
+        strikes.check("visitor")
+    assert (err.value.code, err.value.status) == ("locked_out", 403)
+    assert err.value.retry_after == 24 * 3600
+    assert strikes.check("someone else") == 0
+
+    clock.now += timedelta(hours=24)
+    assert strikes.check("visitor") == 0
+
+
+def test_strikes_only_clear_after_24_hours_without_one(strikes, clock):
+    strikes.record("visitor")
+    clock.now += timedelta(hours=23)
+    strikes.record("visitor")  # pushes the expiry to 24 h from now
+    clock.now += timedelta(hours=23)
+    assert strikes.check("visitor") == 2
+    clock.now += timedelta(hours=1)
+    assert strikes.check("visitor") == 0
+    strikes.record("visitor")  # an expired count starts again at 1, even before TTL deletes it
+    assert strikes.check("visitor") == 1
+
+
+def test_lockout_settings_from_environment(monkeypatch):
+    assert LimitSettings.from_env().off_topic_lockout is False  # off unless switched on
+    monkeypatch.setenv("CHAT_OFF_TOPIC_LOCKOUT", "on")
+    monkeypatch.setenv("CHAT_OFF_TOPIC_LIMIT", "1")
+    monkeypatch.setenv("CHAT_LOCKOUT_HOURS", "2")
+    settings = LimitSettings.from_env()
+    assert (settings.off_topic_lockout, settings.off_topic_limit, settings.lockout_hours) == (
+        True, 1, 2,
+    )  # fmt: skip

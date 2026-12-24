@@ -6,6 +6,7 @@ implement it; swapping them changes nothing else.
 
 Rules for an implementation:
 - yield `events.Status` / `Delta` / `Tool` / `Focus` / `Suggestions`, then one `Finish`;
+- yield `events.Triaged` once the question is classified (off-topic strikes count from it);
 - never write SSE or HTTP, and never worry about unknown ids in links or focus: the harness
   makes them safe (contract 6.6 #3);
 - raise `events.CoreError` for a model or upstream failure (anything else is `internal`);
@@ -48,12 +49,28 @@ class ChatContext:
 
 
 @dataclass(frozen=True)
+class OffTopicStanding:
+    """The visitor's off-topic strikes before this question (src/chat/limits.py). Set by the
+    app, never from the request; None when the lockout is off."""
+
+    strikes: int
+    limit: int
+    hours: int
+
+    @property
+    def remaining_after_this(self) -> int:
+        """Off-topic questions still allowed if this one is off topic too."""
+        return max(0, self.limit - self.strikes - 1)
+
+
+@dataclass(frozen=True)
 class ChatTurn:
     client_request_id: str
     conversation_id: str
     message_id: str
     messages: tuple[ChatMessage, ...]  # oldest first, alternating, ends with the user's question
     context: ChatContext
+    off_topic: OffTopicStanding | None = None
 
     @property
     def question(self) -> str:
@@ -114,6 +131,8 @@ class AnthropicCore:
             summary=f"{plan.query_type}; steps: {steps_string}. {plan.rationale}",
         )
         log.info("triage plan: %s", plan.model_dump_json())
+        yield events.Triaged(plan.query_type)  # the app counts off-topic strikes from this
+        off_topic = turn.off_topic if plan.query_type == "off_topic" else None
 
         # Retrieval: run the plan's steps in order against the in-memory graph and sets
         facts: list[dict] = []
@@ -143,7 +162,7 @@ class AnthropicCore:
 
         # Answer section
         yield events.Status("Thinking...")
-        async for event in self.answerer.answer(turn, facts):
+        async for event in self.answerer.answer(turn, facts, off_topic=off_topic):
             if isinstance(event, events.Finish):  # the turn's usage: triage + answer
                 event = replace(event, usage=add_usage(usage, event.usage))
             yield event

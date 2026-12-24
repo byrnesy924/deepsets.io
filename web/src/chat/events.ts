@@ -8,6 +8,7 @@ export const ERROR_CODES = [
   'too_long',
   'rate_limited',
   'over_budget',
+  'locked_out',
   'upstream',
   'internal',
 ] as const;

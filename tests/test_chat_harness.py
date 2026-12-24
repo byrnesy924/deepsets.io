@@ -13,6 +13,7 @@ from src.chat.events import (
     Status,
     Suggestions,
     Tool,
+    Triaged,
     Usage,
 )
 from src.chat.harness import run_turn
@@ -43,6 +44,15 @@ def test_usage_is_reported_and_sent():
     stream = collect(ScriptedCore(Finish("end", Usage(10, 2))), on_usage=seen.append)
     assert seen == [Usage(10, 2)]
     assert json.loads(events(stream)[-1][1])["usage"] == {"inputTokens": 10, "outputTokens": 2}
+
+
+def test_triage_goes_to_the_app_never_to_the_client():
+    seen = []
+    core = ScriptedCore(Triaged("off_topic"), Delta("hi"), Finish())
+    stream = collect(core, on_triage=seen.append)
+    assert seen == ["off_topic"]
+    assert names(stream) == ["meta", "delta", "done"]
+    assert names(collect(ScriptedCore(Triaged("global"), Finish()))) == ["meta", "done"]
 
 
 def test_unknown_links_and_focus_ids_never_reach_the_client():

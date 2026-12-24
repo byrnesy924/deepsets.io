@@ -484,6 +484,7 @@ in walking order.
 | `too_long` | 413 | "That message is too long." |
 | `rate_limited` | 429 + `Retry-After` | "Too many questions; try again in N s." Retry disabled until then |
 | `over_budget` | 503 | "Chat is resting for today." Chat input disabled |
+| `locked_out` | 403 + `Retry-After` | "Chat is locked for 24 hours after repeated off-topic questions." Chat input disabled |
 | `upstream` | 502 | "The model didn't answer. Retry?" |
 | `internal` | 500 | "Something went wrong. Retry?" |
 
@@ -524,6 +525,10 @@ only; failures are silent (logged in the console).
    `POST /api/v1/chat/cancel {messageId}` (back-end design TODO 11).
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
+   An off-topic lockout (`locked_out`): after N questions the triage agent calls off_topic
+   (default 3, kept 24 h after the latest one, never reset by on-topic questions) the visitor is
+   refused until the strikes expire; the answer to each off-topic question warns how many are
+   left. Toggle: `CHAT_OFF_TOPIC_LOCKOUT` (src/chat/limits.py).
 9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker
    proxies `/api/*`), so no CORS is needed, and the back end accepts only requests that came
    through that proxy; room for a bot-check header (e.g. Turnstile) later.

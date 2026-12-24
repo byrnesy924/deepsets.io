@@ -70,7 +70,15 @@ class Finish:
     usage: Usage | None = None
 
 
-CoreEvent = Status | Delta | Tool | Focus | Suggestions | Finish
+@dataclass(frozen=True)
+class Triaged:
+    """How the triage agent classified the question. Internal: the harness hands it to the app
+    (off-topic strikes) and never sends it to the client."""
+
+    query_type: str
+
+
+CoreEvent = Status | Delta | Tool | Focus | Suggestions | Triaged | Finish
 
 
 class CoreError(Exception):

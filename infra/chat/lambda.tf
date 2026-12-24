@@ -116,6 +116,9 @@ resource "aws_lambda_function" "chat" {
       CHAT_DAILY_CAP_USD           = tostring(var.daily_cap_usd)
       CHAT_PRICE_INPUT_PER_MTOK    = tostring(var.price_input_per_mtok)
       CHAT_PRICE_OUTPUT_PER_MTOK   = tostring(var.price_output_per_mtok)
+      CHAT_OFF_TOPIC_LOCKOUT       = var.off_topic_lockout ? "on" : "off"
+      CHAT_OFF_TOPIC_LIMIT         = tostring(var.off_topic_limit)
+      CHAT_LOCKOUT_HOURS           = tostring(var.lockout_hours)
     }
   }
 

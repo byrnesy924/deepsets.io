@@ -8,6 +8,8 @@ Table `deepsets-chat` (infra/chat), one key `pk`, items told apart by prefix:
     spend#<YYYYMMDD>                 usd_micros  model spend today (UTC)   expires after 90 days
     feedback#<messageId>             rating...   one per answer, replaced  expires after 1 year
                                                  on re-send (src/chat/feedback.py)
+    strike#<client>                  count       off-topic questions       expires lockout_hours
+                                                 (the triage agent's call) after the latest one
 
 Every counter changes with ONE atomic UpdateItem (`ADD` + a condition), never read-then-write,
 so two Lambdas serving the same visitor at once can't both slip under the limit.
@@ -20,6 +22,13 @@ the /64 prefix, since one person holds a whole /64.
 Lambda, set in infra/chat (Terraform), defaults below:
     CHAT_RATE_PER_MINUTE=5  CHAT_RATE_PER_DAY=60  CHAT_DAILY_CAP_USD=1.00
     CHAT_PRICE_INPUT_PER_MTOK, CHAT_PRICE_OUTPUT_PER_MTOK  (the model's $ per million tokens)
+    CHAT_OFF_TOPIC_LOCKOUT=off  CHAT_OFF_TOPIC_LIMIT=3  CHAT_LOCKOUT_HOURS=24
+
+**Off-topic lockout** (the toggle is CHAT_OFF_TOPIC_LOCKOUT, `on` in infra/chat): each question
+the triage agent calls off_topic is a strike. Strikes never reset on an on-topic question; each
+one pushes the expiry to `lockout_hours` after it, so they clear only after that long with no
+off-topic question. At `off_topic_limit` strikes the visitor is refused (403 locked_out) until
+the expiry, i.e. `lockout_hours` after the strike that locked them out.
 """
 
 import hashlib
@@ -30,7 +39,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import boto3
 
@@ -48,6 +57,9 @@ class LimitSettings:
     # them to the real model's when the AI-engineering feature picks one (design doc TODO 11).
     input_usd_per_mtok: float = 0.10
     output_usd_per_mtok: float = 0.50
+    off_topic_lockout: bool = False  # the toggle: Terraform turns it on for the Lambda
+    off_topic_limit: int = 3
+    lockout_hours: int = 24
 
     @classmethod
     def from_env(cls) -> "LimitSettings":
@@ -61,6 +73,10 @@ class LimitSettings:
             output_usd_per_mtok=float(
                 env("CHAT_PRICE_OUTPUT_PER_MTOK", default.output_usd_per_mtok)
             ),
+            off_topic_lockout=env("CHAT_OFF_TOPIC_LOCKOUT", "off").strip().lower()
+            in ("on", "true", "1"),
+            off_topic_limit=int(env("CHAT_OFF_TOPIC_LIMIT", default.off_topic_limit)),
+            lockout_hours=int(env("CHAT_LOCKOUT_HOURS", default.lockout_hours)),
         )
 
     def cost_usd_micros(self, usage: Usage) -> int:
@@ -177,3 +193,122 @@ class DynamoLimits:
                 ":expires": {"N": _epoch(now + timedelta(days=90))},
             },
         )
+
+
+# --- off-topic lockout -------------------------------------------------------------------------
+
+
+def _locked_out(retry_after: int, hours: int) -> RequestError:
+    return RequestError(
+        "locked_out",
+        403,
+        f"Chat is locked for {hours} hours after repeated off-topic questions.",
+        retry_after=retry_after,
+    )
+
+
+class OffTopicStrikes(Protocol):
+    """Where a visitor's off-topic strikes are kept. Blocking: the app runs these in a thread."""
+
+    limit: int
+    hours: int
+
+    def check(self, client: str) -> int:
+        """The visitor's strikes so far, or raises `RequestError` 403 locked_out at the limit."""
+        ...
+
+    def record(self, client: str) -> None:
+        """Add one strike (the triage agent called the question off_topic)."""
+        ...
+
+
+class DynamoStrikes:
+    """Strikes in the chat table (key ``strike#<client>``), one atomic UpdateItem per strike."""
+
+    def __init__(
+        self,
+        table: str,
+        settings: LimitSettings,
+        *,
+        client: Any | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        self.table = table
+        self.limit = settings.off_topic_limit
+        self.hours = settings.lockout_hours
+        self.client = client or boto3.client("dynamodb")
+        self.clock = clock or (lambda: datetime.now(UTC))
+
+    def check(self, client: str) -> int:
+        item = self.client.get_item(
+            TableName=self.table, Key={"pk": {"S": f"strike#{client}"}}, ConsistentRead=True
+        ).get("Item")
+        if not item:
+            return 0
+        # TTL deletes expired items only eventually (up to days later): check the time too.
+        expires = int(item["expires_at"]["N"])
+        left = expires - int(self.clock().timestamp())
+        if left <= 0:
+            return 0
+        strikes = int(item["count"]["N"])
+        if strikes >= self.limit:
+            raise _locked_out(left, self.hours)
+        return strikes
+
+    def record(self, client: str) -> None:
+        expires = self.clock() + timedelta(hours=self.hours)
+        # An expired item TTL hasn't deleted yet would carry its old count: start again at 1.
+        try:
+            self.client.update_item(
+                TableName=self.table,
+                Key={"pk": {"S": f"strike#{client}"}},
+                UpdateExpression="ADD #count :one SET expires_at = :expires",
+                ConditionExpression="attribute_not_exists(expires_at) OR expires_at > :now",
+                ExpressionAttributeNames={"#count": "count"},
+                ExpressionAttributeValues={
+                    ":one": {"N": "1"},
+                    ":expires": {"N": _epoch(expires)},
+                    ":now": {"N": _epoch(self.clock())},
+                },
+            )
+        except self.client.exceptions.ConditionalCheckFailedException:
+            self.client.put_item(
+                TableName=self.table,
+                Item={
+                    "pk": {"S": f"strike#{client}"},
+                    "count": {"N": "1"},
+                    "expires_at": {"N": _epoch(expires)},
+                },
+            )
+
+
+class MemoryStrikes:
+    """Strikes in this process's memory: for trying the lockout locally, where there's no
+    DynamoDB (src/chat_local.py). Not used on Lambda.
+
+    TODO(remove): local testing only. Delete once the lockout is settled, or once local runs
+    use a real table (CHAT_TABLE); create_default_app is the only caller.
+    """
+
+    def __init__(self, settings: LimitSettings, clock: Callable[[], datetime] | None = None):
+        self.limit = settings.off_topic_limit
+        self.hours = settings.lockout_hours
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self._strikes: dict[str, tuple[int, datetime]] = {}  # client -> (count, expires)
+
+    def _current(self, client: str) -> tuple[int, datetime | None]:
+        count, expires = self._strikes.get(client, (0, None))
+        if expires is None or expires <= self.clock():
+            return 0, None
+        return count, expires
+
+    def check(self, client: str) -> int:
+        count, expires = self._current(client)
+        if expires is not None and count >= self.limit:
+            left = max(1, math.ceil((expires - self.clock()).total_seconds()))
+            raise _locked_out(left, self.hours)
+        return count
+
+    def record(self, client: str) -> None:
+        count, _ = self._current(client)
+        self._strikes[client] = (count + 1, self.clock() + timedelta(hours=self.hours))
