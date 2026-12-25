@@ -10,11 +10,15 @@ from src import refresh_web_graph as refresh
 def calls(monkeypatch):
     """Replace every step with a recorder; ``outcomes`` lets a test make a step fail."""
     log: list[tuple] = []
-    outcomes = {"clean": True, "pull-state": 0, "export": 0, "publish": 0}
+    clean_args: list[tuple] = []
+    outcomes = {"clean": True, "pull-state": 0, "export": 0, "publish": 0, "clean_args": clean_args}
 
-    monkeypatch.setattr(
-        refresh, "clean_step", lambda src: log.append(("clean",)) or outcomes["clean"]
-    )
+    def fake_clean(src, s3=None):
+        log.append(("clean",))
+        clean_args.append((src, s3))
+        return outcomes["clean"]
+
+    monkeypatch.setattr(refresh, "clean_step", fake_clean)
     monkeypatch.setattr(
         refresh.export_web_graph,
         "main",
@@ -59,3 +63,70 @@ def test_no_publish(calls):
     log, _ = calls
     assert refresh.main(["--skip-clean", "--no-publish"]) == 0
     assert log == [("export",)]
+
+
+def test_bronze_needs_write_silver(calls):
+    log, _ = calls
+    with pytest.raises(SystemExit):
+        refresh.main(["--raw-source", "bronze"])
+    assert log == []
+
+
+def test_s3_needs_bronze(calls):
+    log, _ = calls
+    with pytest.raises(SystemExit):
+        refresh.main(["--s3", "some-bucket"])
+    assert log == []
+
+
+def test_bronze_from_s3_reaches_the_clean_step(calls):
+    log, outcomes = calls
+    argv = ["--raw-source", "bronze", "--write-silver", "--s3", "some-bucket", "--no-publish"]
+    assert refresh.main(argv) == 0
+    assert outcomes["clean_args"] == [("bronze", "some-bucket")]
+    assert log == [("clean",), ("export",)]
+
+
+def test_skip_clean_does_not_need_write_silver(calls):
+    log, _ = calls
+    assert refresh.main(["--raw-source", "bronze", "--skip-clean", "--no-publish"]) == 0
+    assert log == [("export",)]
+
+
+def test_legacy_input_is_loaded_as_before(monkeypatch):
+    monkeypatch.setattr(refresh, "load_raw_tracklists", lambda src: f"rows from {src}")
+    assert refresh.load_clean_input("legacy.csv") == ("rows from legacy.csv", None, ["legacy.csv"])
+
+
+def test_bronze_input_is_loaded_like_the_check_and_parsed(monkeypatch):
+    seen = {}
+
+    def fake_sources(sources, root=None, *, storage=None):
+        seen["storage"] = storage
+        return "raw rows", ["bronze manifest"]
+
+    monkeypatch.setattr(refresh, "load_bronze_sources", fake_sources)
+    monkeypatch.setattr(refresh, "load_no_split_names", lambda: ["Name"])
+    monkeypatch.setattr(
+        "src.scrapers.track_parser.parse_bronze_set_lists",
+        lambda raw, names: f"parsed {raw} {names}",
+    )
+    assert refresh.load_clean_input("bronze") == (
+        "raw rows",
+        "parsed raw rows ['Name']",
+        ["bronze manifest"],
+    )
+    assert seen["storage"] is None  # local bronze unless --s3
+
+
+def test_silver_only_stops_after_the_silver_run(calls):
+    log, _ = calls
+    assert refresh.main(["--silver-only"]) == 0
+    assert log == [("clean",)]
+
+
+def test_silver_only_needs_something_to_clean(calls):
+    log, _ = calls
+    with pytest.raises(SystemExit):
+        refresh.main(["--silver-only", "--skip-clean"])
+    assert log == []
