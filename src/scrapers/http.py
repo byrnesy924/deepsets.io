@@ -2,6 +2,9 @@
 
 - Honest User-Agent, no browser imitation. No cookies, except an account's session cookie
   when the site has agreed to it (``cookie``, sent to ``cookie_host`` only; never logged).
+- Only talks to ``allowed_hosts`` (required: no default, so a new scraper can't forget it). A URL
+  on any other host is never requested, not even for its robots.txt, and neither is a redirect
+  to one: a scraped page's link can't point the client somewhere else.
 - Obeys robots.txt (fetched once per client): a disallowed URL is never requested. Rules are
   matched as RFC 9309 says (``Robots``), the same on every Python version.
 - Waits ``min_delay`` + random jitter between requests (robots ``Crawl-delay`` if larger).
@@ -22,9 +25,10 @@ import logging
 import random
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
@@ -114,6 +118,24 @@ class BlockedError(RuntimeError):
     """Too many 403s in a row: stop the run rather than keep knocking."""
 
 
+class OffHostError(Exception):
+    """A redirect that would leave the client's allowed hosts. Raised from a response hook,
+    before the next request is sent."""
+
+
+def _host_of(url: str) -> str | None:
+    """The lower-case host of a URL; None when it has none or is malformed (never raises)."""
+    try:
+        return urlsplit(url).hostname
+    except ValueError:  # an unclosed IPv6 bracket, ...
+        return None
+
+
+def hosts_of(*urls: str) -> frozenset[str]:
+    """The host names of some URLs: ``PoliteClient(allowed_hosts=hosts_of(BASE_URL))``."""
+    return frozenset(host for url in urls if (host := _host_of(url)))
+
+
 @dataclass(frozen=True)
 class FetchResult:
     url: str
@@ -132,6 +154,7 @@ class PoliteClient:
     def __init__(
         self,
         *,
+        allowed_hosts: Iterable[str],
         user_agent: str = USER_AGENT,
         min_delay: float = 8.0,
         jitter: float = 4.0,
@@ -147,6 +170,9 @@ class PoliteClient:
         now=lambda: datetime.now(UTC),
         rng: random.Random | None = None,
     ):
+        self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
+        if not self.allowed_hosts:
+            raise ValueError("allowed_hosts is empty: the client could not request anything")
         self.user_agent = user_agent
         self.min_delay = min_delay
         self.jitter = jitter
@@ -157,9 +183,13 @@ class PoliteClient:
         self._cookie_host = cookie_host
         if self._cookie and not cookie_host:
             raise ValueError("a cookie needs the one host it may be sent to")
+        if cookie_host and cookie_host.lower() not in self.allowed_hosts:
+            raise ValueError(f"cookie_host {cookie_host!r} is not in allowed_hosts")
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
+        # Runs on every response, redirects included, before requests follows the next hop.
+        self.session.hooks["response"].append(self._guard_redirect)
         self._sleep, self._clock, self._now = sleep, clock, now
         self._rng = rng or random.Random()
         self._last_request: float | None = None
@@ -177,7 +207,7 @@ class PoliteClient:
             try:
                 response = self.session.get(f"{origin}/robots.txt", timeout=self.timeout)
                 lines = response.text.splitlines() if response.status_code == 200 else []
-            except requests.RequestException as exc:
+            except (requests.RequestException, OffHostError) as exc:
                 logger.warning("robots.txt unavailable for %s: %s", origin, exc)
                 lines = []
             parser = Robots(lines)
@@ -187,7 +217,30 @@ class PoliteClient:
                 self.min_delay = float(delay)
         return self._robots[origin]
 
+    def host_allowed(self, url: str) -> bool:
+        """Is this an http(s) URL on one of ``allowed_hosts``? (Ports are ignored; a
+        ``user@`` prefix can't fool it: the host is what follows the ``@``.)"""
+        try:
+            scheme = urlsplit(url).scheme
+        except ValueError:
+            return False
+        return scheme in ("http", "https") and _host_of(url) in self.allowed_hosts
+
+    def _guard_redirect(self, response, **_kwargs):
+        """Response hook: refuse to follow a redirect to a host that is not allowed."""
+        if response.is_redirect:
+            try:
+                target = urljoin(response.url, response.headers["location"])
+            except ValueError:
+                target = ""  # unreadable: refused below
+            if not self.host_allowed(target):
+                host = _host_of(target) or "an invalid URL"
+                raise OffHostError(f"redirect to {host} (host not allowed)")
+        return response
+
     def allowed(self, url: str) -> bool:
+        if not self.host_allowed(url):  # before robots.txt: that would contact the host too
+            return False
         return self._robots_for(url).can_fetch(self.user_agent, url)
 
     # ------------------------------------------------------------ requests
@@ -213,6 +266,10 @@ class PoliteClient:
         return self._cookie is not None
 
     def _request(self, method: str, url: str, **kwargs) -> FetchResult:
+        if not self.host_allowed(url):
+            host = _host_of(url) or "an invalid URL"
+            error = f"host not allowed: {host}"
+            return FetchResult(url, self._now(), None, "disallowed", error=error)
         if not self.allowed(url):
             return FetchResult(url, self._now(), None, "disallowed")
         if self._cookie and urlsplit(url).hostname == self._cookie_host:
@@ -223,6 +280,8 @@ class PoliteClient:
             fetched_at = self._now()
             try:
                 response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            except OffHostError as exc:
+                return FetchResult(url, fetched_at, None, "disallowed", error=str(exc))
             except requests.RequestException as exc:
                 result = FetchResult(url, fetched_at, None, "error", error=str(exc))
             else:

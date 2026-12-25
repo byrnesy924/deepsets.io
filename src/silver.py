@@ -16,6 +16,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 import pandas as pd
@@ -82,14 +83,31 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def redact_uri(source: str | Path) -> str:
+    """The URI with anything secret removed, for the manifest (which is stored and published).
+
+    Drops credentials (``user:password@``), the query string (a presigned URL's signature, an API
+    token) and the fragment. ``s3://bucket/key``, local paths and anything without ``://`` are
+    unchanged: the scheme, host and path are what a lineage record needs."""
+    text = str(source)
+    if "://" not in text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "<unparseable uri>"
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
 def describe_input(source: str | Path, project_root: Path = PATHS.root) -> dict:
     """Lineage record for one input: its URI, plus size and hash when it is a local file.
 
     Local files inside the project are recorded relative to it, with forward slashes
-    (``data/raw/…``), so the same input gives the same record on any machine or in CI."""
+    (``data/raw/…``), so the same input gives the same record on any machine or in CI. A URI is
+    recorded without credentials, query string or fragment (``redact_uri``)."""
     path = Path(source)
     if "://" in str(source) or not path.is_file():
-        return {"uri": str(source)}
+        return {"uri": redact_uri(source)}
     resolved = path.resolve()
     uri = (
         resolved.relative_to(project_root.resolve()).as_posix()

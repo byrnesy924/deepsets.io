@@ -32,6 +32,7 @@ from src.scrapers.models import (
     SetLinkRow,
     SetRow,
     TrackRow,
+    is_safe_site_set_id,
 )
 from src.storage import Storage
 
@@ -102,6 +103,9 @@ class BronzeStore:
 
     @staticmethod
     def html_prefix(site: str, site_set_id: str) -> str:
+        # The id comes from a scraped page and names a storage key: refuse anything but plain ids.
+        if not is_safe_site_set_id(site_set_id) or not is_safe_site_set_id(site):
+            raise ValueError(f"unsafe site or set id for a storage key: {site!r}, {site_set_id!r}")
         return f"{PREFIX}/html/site={site}/set_id={site_set_id}/"
 
     def put_html(self, site: str, site_set_id: str, fetched_at: datetime, html: bytes) -> str:

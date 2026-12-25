@@ -8,11 +8,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Literal
 
 BRONZE_SCHEMA_VERSION = 1
+
+# A site's own set id (1001tracklists "1qp11qkk", a ryser.id UUID, a Brizm slug) becomes part of
+# storage keys and request URLs, so it must be plain: no path separators, dots, colons (a drive
+# letter, or an NTFS stream on Windows) or other characters a scraped page could use to write
+# outside its folder or change the URL requested.
+_SAFE_SITE_SET_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def is_safe_site_set_id(value: object) -> bool:
+    return isinstance(value, str) and _SAFE_SITE_SET_ID.fullmatch(value) is not None
+
 
 IdStatus = Literal["identified", "partial_id", "full_id"]
 

@@ -6,20 +6,34 @@ the same tests (``tests/test_storage.py``), so code written against the port beh
 either. ``Cdn`` is the same idea for cache invalidation.
 
 S3 has no folders: a bucket maps **keys** (strings like ``graph/v1/x.json``) to bytes plus
-metadata. Keys here are always ``/``-separated, never start with ``/``, and never contain ``..``.
+metadata. Keys here are always ``/``-separated, never start with ``/``, never contain ``..``, and
+never contain a character Windows reserves (see ``check_key``).
 """
 
 import os
+import re
 from pathlib import Path
 from typing import Protocol
 
 import boto3
 
+# Valid in an S3 key but not in a Windows path, and no key here needs them. ":" is the dangerous
+# one: ``C:/x`` or ``C:x`` makes ``root / key`` leave the root (a drive), and ``name:stream``
+# writes a hidden NTFS alternate data stream. Control characters and ``* ? " < > |`` make the
+# local write fail or behave differently from S3.
+_RESERVED_KEY_CHARS = re.compile(r'[\x00-\x1f:*?"<>|]')
+
 
 def check_key(key: str) -> str:
     """Reject keys that would behave differently on disk and in S3 (or escape the folder)."""
     parts = key.split("/")
-    if not key or key.startswith("/") or "\\" in key or any(p in ("", ".", "..") for p in parts):
+    if (
+        not key
+        or key.startswith("/")
+        or "\\" in key
+        or any(p in ("", ".", "..") for p in parts)
+        or _RESERVED_KEY_CHARS.search(key)
+    ):
         raise ValueError(f"Invalid storage key: {key!r}")
     return key
 

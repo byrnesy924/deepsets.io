@@ -238,6 +238,10 @@ listing. A set "has open IDs" when any track is `full_id` or `partial_id`.
   which differs on every load (ads, view counts).
 
 ### HTTP behaviour
+- Only request `allowed_hosts` (required by `PoliteClient`, set per site): a URL on any other
+  host is `disallowed` without a request (not even its `robots.txt`), and a redirect to one is not
+  followed (checked on each hop, before it is requested). A scraped link can't send the client
+  elsewhere, and the account cookie only ever goes to its own host.
 - Check `robots.txt` once per run; never request a disallowed path. Rules are matched as RFC
   9309 says (longest match wins), by our own `Robots` in `http.py`: `urllib.robotparser` used the
   first matching rule before its 2025 patch releases, so the answer depended on the Python version.
@@ -310,6 +314,11 @@ can be seen and fixed later.
   across runs. It replaces the name-based cache key and joins `sets`, `set_links` and
   `tracklists`. (A cross-site set id, for one set listed on two sites, is a silver concern:
   stage 6.)
+- `site_set_id` comes from a scraped page and becomes part of storage keys and request URLs, so
+  it must match `[A-Za-z0-9_-]{1,64}` (`is_safe_site_set_id`, `src/scrapers/models.py`). The parsers
+  skip a set with any other id (a warning is logged) and `BronzeStore.html_prefix` refuses one.
+  `check_key` (`src/storage.py`) also rejects `:` and the other characters Windows reserves, so a
+  key can neither leave the `LocalStorage` root nor write an NTFS stream.
 - `tracklists` key: `(set_id, track_position)`.
 
 **`set_index`**: one row per set found by discovery in this run.
@@ -332,7 +341,7 @@ can be seen and fixed later.
 | `set_id`, `set_url` | string, not null | |
 | `fetched_at` | timestamp (UTC), not null | |
 | `http_status` | int, null | null for network errors |
-| `outcome` | string, not null | `ok`, `not_found`, `blocked`, `rate_limited`, `error`, `disallowed` (robots.txt), `challenge` (a bot-check page served with 200: not stored), `cache` (seeded from the legacy cache) |
+| `outcome` | string, not null | `ok`, `not_found`, `blocked`, `rate_limited`, `error`, `disallowed` (robots.txt, or a host that is not allowed), `challenge` (a bot-check page served with 200: not stored), `cache` (seeded from the legacy cache) |
 | `html_key` | string, null | the stored page, when `ok` or `cache` |
 | `payload_sha256` | string, null | of the decompressed body; spots unchanged re-fetches |
 | `bytes` | int, null | |

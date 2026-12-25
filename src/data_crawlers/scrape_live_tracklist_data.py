@@ -15,10 +15,13 @@ from src.utils.data_loading import PATHS
 # step 1 - crawl site map looking for boiler-room sets
 
 
+REQUEST_TIMEOUT = 30  # seconds: a stalled server must not hang a worker (or the whole Pool)
+
+
 class LiveTrackListPage():
     def __init__(self, url: str):
         self.url = url
-        self.response = requests.get(url=url)  # move into function and pass into object
+        self.response = requests.get(url=url, timeout=REQUEST_TIMEOUT)  # move into function and pass into object
 
         self.soup = BeautifulSoup(self.response.text, 'html.parser')
         self.regex_remove_tags = re.compile(r"<[^>]*>")
@@ -95,7 +98,7 @@ def get_urls_for_boiler_rooms():
     for i in range(13):  # Hardcoded for point in time
         site_map_url = f"https://www.livetracklist.com/sitemap-page-{i+1}.xml"
 
-        site_map_page_request = requests.get(url=site_map_url)
+        site_map_page_request = requests.get(url=site_map_url, timeout=REQUEST_TIMEOUT)
         
         # parse xml
         site_map_events = ElementTree.fromstring(site_map_page_request.content)
