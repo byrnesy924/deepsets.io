@@ -163,7 +163,7 @@ TRIAGE = AgentConfig(
     model=HAIKU,
     system=TRIAGE_SYSTEM,
     max_tokens=4_000,
-    effort="low",  # a routing decision: speed matters more than depth; prevents thinking and multiple steps
+    effort="low",  # speed matters more than depth; prevents thinking and multiple steps
 )
 
 # --------------------------------------------------------------------------------------------
