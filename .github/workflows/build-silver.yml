@@ -1,0 +1,98 @@
+# Build silver from the scrapers' bronze in GitHub instead of on a laptop.
+# Run by hand: Actions > build-silver > Run workflow (on main). Bronze -> silver is deliberate,
+# never scheduled (docs/pipeline_map.md). Then publish it: Actions > publish-graph > Run workflow.
+#
+#   bronze (AWS private bucket) ─► check ─► clean ─► new silver run ─► AWS private bucket (silver/)
+#
+# Credentials: AWS through OIDC (no stored key; role boiler-room-silver-builder, defined in
+# infra/pipeline/github_silver_builder.tf). It reads bronze runs and silver and writes silver; it
+# can't delete anything. It exists only inside the `production` environment, which only `main`
+# may use.
+# Same bronze as the latest silver run -> "unchanged": the run is reused and nothing is uploaded.
+#
+# Setup (once): production environment variable AWS_SILVER_BUILDER_ROLE_ARN (terraform output
+# silver_builder_role_arn; not a secret). BRA_PRIVATE_BUCKET is already set for publish-graph.
+name: build-silver
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One build at a time, and never cancel one half-way.
+concurrency:
+  group: build-silver
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Belt and braces: the environment's branch rule already blocks other branches.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://map.deepsets.io
+    permissions:
+      contents: read
+      id-token: write # lets the job request the OIDC token AWS trusts
+    env:
+      BRA_PRIVATE_BUCKET: ${{ vars.BRA_PRIVATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies (exactly uv.lock)
+        run: uv sync --locked --no-dev
+
+      - name: AWS login (OIDC -> one-hour role session)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_SILVER_BUILDER_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Show the assumed role (proves the OIDC login)
+        run: aws sts get-caller-identity --query Arn --output text
+
+      - name: Download existing silver runs
+        # A fresh runner has none; without them the new run is not compared with the latest one
+        # (row-count check) and identical data is not recognised and reused.
+        run: aws s3 sync "s3://$BRA_PRIVATE_BUCKET/silver/" data/processed/silver/ --only-show-errors
+
+      - name: Check the bronze data (writes nothing)
+        # The same gate as on a laptop: quality checks against the latest silver, and the web
+        # graph is built in memory and checked against the contract. Exits 1 on a failure.
+        run: uv run --no-sync python -m src.check_bronze_clean --s3 "$BRA_PRIVATE_BUCKET"
+
+      - name: Bronze -> silver
+        # --no-sync: use the environment installed above (no dev tools), don't re-sync it
+        run: |
+          uv run --no-sync python -m src.refresh_web_graph \
+            --raw-source bronze --s3 "$BRA_PRIVATE_BUCKET" --write-silver --silver-only
+
+      - name: Upload the new silver run (data first, manifest last)
+        # A run counts only once its manifest exists (the commit marker), so it must land last:
+        # `aws s3 sync` uploads in parallel and could otherwise publish the manifest first.
+        # No --delete: the role can't, and runs never change.
+        run: |
+          aws s3 sync data/processed/silver "s3://$BRA_PRIVATE_BUCKET/silver/" \
+            --exclude "*_manifest.json" --exclude "*.tmp" --only-show-errors
+          aws s3 sync data/processed/silver "s3://$BRA_PRIVATE_BUCKET/silver/" \
+            --exclude "*" --include "*_manifest.json" --only-show-errors
+
+      - name: Summary
+        run: |
+          latest=$(ls -d data/processed/silver/cleaned_boiler_room_data/run=* | sort | tail -n 1)
+          {
+            echo '### Latest silver run'
+            echo '```json'
+            jq '{runId, rows, gitCommit, previousRunId: .quality.previousRunId,
+                 notPassed: [.quality.checks[] | select(.passed == false) | {check, severity, value}]}' \
+              "$latest/_manifest.json"
+            echo '```'
+            echo 'Next: Actions > publish-graph > Run workflow.'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -104,7 +104,11 @@ uv run python -m src.check_bronze_clean                      # parse, clean, sil
 uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
 uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
 uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # the same from S3 bronze
+uv run python -m src.refresh_web_graph --raw-source bronze --s3 <bucket> --write-silver  # same silver (no Graphistry), then export + local publish
 ```
+**On GitHub:** Actions → **build-silver** → Run workflow (on `main`). It runs the check, writes the
+silver run, and uploads it to the private bucket (data first, manifest last); then run
+**publish-graph**. Role: `boiler-room-silver-builder` (`infra/pipeline/github_silver_builder.tf`).
 Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
 ### A. Preview locally (nothing goes live)
@@ -613,7 +617,7 @@ per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lamb
   `site=brizm`); private, not yet used by silver.
 - **Legacy (still the silver input until the backfill):**
   `data/raw/1001_tracklist_set_lists.csv`, `1001_tracklist_htmls/` (the script that wrote them
-  was deleted 2026-12-14; `src/data_crawlers/` keeps only the livetracklist scraper).
+  was deleted 2026-12-14, with the rest of `src/data_crawlers/`).
 
 **Rules:** immutable (pages are never overwritten), never enriched (no genres, no communities).
 
