@@ -51,7 +51,12 @@ def test_emf_line_shape():
 
     [metrics] = record["_aws"]["CloudWatchMetrics"]
     assert metrics["Namespace"] == NAMESPACE
-    assert {m["Name"] for m in metrics["Metrics"]} == {"Turns", "FailedTurns", "CostMicros"}
+    assert {m["Name"] for m in metrics["Metrics"]} == {
+        "Turns",
+        "FailedTurns",
+        "ModelUnavailable",
+        "CostMicros",
+    }
     # Every metric named in _aws must be a top-level number in the same record (EMF's rule).
     assert (record["Turns"], record["FailedTurns"], record["CostMicros"]) == (1, 0, 26)
     assert record["messageId"] == "m_1" and record["durationMs"] == 812

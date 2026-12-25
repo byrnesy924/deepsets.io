@@ -5,9 +5,10 @@
 #   deepsets-chat-failed-turns  turns answered with an `error` event (model or core failures)
 #   deepsets-chat-throttles     the concurrency ceiling turned visitors away
 #   deepsets-chat-spend         model spend in the last 24 h passed 80% of the daily cap
+#   deepsets-chat-model-unavailable  the model can't be used: Anthropic credit gone or key rejected
 #
 # "Missing data" means no traffic, which is fine: treated as not breaching.
-# Cost: free tier covers 10 alarms; these are 4.
+# Cost: free tier covers 10 alarms; these are 5.
 
 data "aws_sns_topic" "alerts" {
   name = "deepsets-alerts"
@@ -79,6 +80,24 @@ resource "aws_cloudwatch_metric_alarm" "spend" {
   evaluation_periods  = 1
   comparison_operator = "GreaterThanThreshold"
   threshold           = var.daily_cap_usd * 0.8 * 1000000 # micro-dollars
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+}
+
+# One turn is enough: the visitor already sees "the chat is currently unavailable" and nothing
+# fixes itself. Needs the owner to top up Anthropic credit or fix the key (docs/pipeline_map.md F).
+# From the ModelUnavailable metric in the per-turn EMF line (src/chat/telemetry.py).
+resource "aws_cloudwatch_metric_alarm" "model_unavailable" {
+  alarm_name          = "${local.name}-model-unavailable"
+  alarm_description   = "The chat can't reach the model: Anthropic credit used up, or the API key was rejected. Top up at console.anthropic.com or rotate the key. ${local.runbook}"
+  namespace           = "Deepsets/Chat"
+  metric_name         = "ModelUnavailable"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.alarm_actions
   ok_actions          = local.alarm_actions

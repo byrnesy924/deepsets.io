@@ -151,7 +151,9 @@ export function errorText(error: ChatError, now = Date.now(), until: number | nu
         : 'Too many questions; try again shortly.';
     }
     case 'over_budget':
-      return 'Chat is resting for today.';
+      return 'The chat is currently unavailable. Please try again later.';
+    case 'locked_out':
+      return 'Chat is locked for 24 hours after repeated off-topic questions.';
     case 'upstream':
       return "The model didn't answer.";
     case 'network':
@@ -163,4 +165,7 @@ export function errorText(error: ChatError, now = Date.now(), until: number | nu
 
 /** Errors that a Retry button can help with. */
 export const canRetry = (error: ChatError) =>
-  error.code !== 'bad_request' && error.code !== 'too_long' && error.code !== 'over_budget';
+  error.code !== 'bad_request' &&
+  error.code !== 'too_long' &&
+  error.code !== 'over_budget' &&
+  error.code !== 'locked_out';

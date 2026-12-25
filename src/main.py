@@ -103,8 +103,8 @@ if __name__ == "__main__":
     print(df.isnull().sum())
 
     # Genre Data
-    df = discogs_functional_flow(df=df)
-    df = spotify_functional_flow(df=df)
+    # df = discogs_functional_flow(df=df)
+    # df = spotify_functional_flow(df=df)
 
     # Graph Analytics
     df_of_edges, df_of_nodes = create_edglist(df=df)

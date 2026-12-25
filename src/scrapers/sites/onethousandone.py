@@ -8,6 +8,7 @@ like"). Everything here is pure: no network, no clock, no file system. Network c
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -24,9 +25,12 @@ from src.scrapers.models import (
     SetRef,
     SetRow,
     TrackRow,
+    is_safe_site_set_id,
     make_set_id,
     tracklist_hash,
 )
+
+logger = logging.getLogger(__name__)
 
 SITE = "1001tracklists"
 BASE_URL = "https://www.1001tracklists.com"
@@ -35,7 +39,7 @@ PARSER_VERSION = f"{SITE}@4"  # bump whenever the parser's output can change
 _WS = re.compile(r"\s+")
 _ISO_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _IDED = re.compile(r"(\d+|all)\s*/\s*(\d+)", re.IGNORECASE)
-_SET_ID_IN_URL = re.compile(r"/tracklist/([^/]+)/")
+_SET_ID_IN_URL = re.compile(r"/tracklist/([A-Za-z0-9_-]+)/")  # same alphabet as is_safe_site_set_id
 _FULL_ID = re.compile(r"^ID\s+-\s+ID\b", re.IGNORECASE)
 _MEDIA_TAB = re.compile(r"mediaTab(\d+)")
 _MEDIA_ITEM = re.compile(r"^mediaItem(.+)$")
@@ -120,6 +124,9 @@ def parse_index(html: str, platform: str) -> list[IndexEntry]:
         if href is None and (match := _ONCLICK_URL.search(str(item.get("onclick", "")))):
             href = match.group(1)
         if href is None:
+            continue
+        if not is_safe_site_set_id(item["data-id"]):
+            logger.warning("skipping a set with an unsafe id: %r", str(item["data-id"])[:80])
             continue
         ided, total = _parse_ided(_text(item.find("div", title="IDed tracks / total tracks")))
         entries.append(

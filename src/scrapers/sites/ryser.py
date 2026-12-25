@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import parse_qs, quote, urlsplit
 
-from src.scrapers.http import PoliteClient
+from src.scrapers.http import PoliteClient, hosts_of
 from src.scrapers.models import (
     BRONZE_SCHEMA_VERSION,
     IndexEntry,
@@ -46,6 +46,7 @@ from src.scrapers.models import (
     SetRef,
     SetRow,
     TrackRow,
+    is_safe_site_set_id,
     make_set_id,
     tracklist_hash,
 )
@@ -188,6 +189,7 @@ class RyserClient(PoliteClient):
     """
 
     def __init__(self, **kwargs):
+        kwargs.setdefault("allowed_hosts", hosts_of(BASE_URL))
         kwargs.setdefault("min_delay", 2.0)
         kwargs.setdefault("jitter", 1.0)
         super().__init__(**kwargs)
@@ -247,6 +249,9 @@ def parse_search(body: str | bytes, source: Source) -> list[IndexEntry]:
     entries = []
     for summary in sets:
         if not summary.get("id") or not source.matches(summary):
+            continue
+        if not is_safe_site_set_id(summary["id"]):
+            logger.warning("skipping a set with an unsafe id: %r", str(summary["id"])[:80])
             continue
         link_type = _link_type(summary.get("source_url"))
         entries.append(

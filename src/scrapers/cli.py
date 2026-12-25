@@ -73,7 +73,12 @@ EXPIRED_HINT = (
 
 def tracklists_client(cookie: str | None = None) -> PoliteClient:
     """The 1001tracklists client: its access-limit answers end the run (no retries)."""
-    return PoliteClient(limit_statuses=LIMIT_STATUSES, cookie=cookie, cookie_host=COOKIE_HOST)
+    return PoliteClient(
+        allowed_hosts={COOKIE_HOST},
+        limit_statuses=LIMIT_STATUSES,
+        cookie=cookie,
+        cookie_host=COOKIE_HOST,
+    )
 
 
 def local_cookie() -> str | None:

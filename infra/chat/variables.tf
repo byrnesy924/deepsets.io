@@ -25,6 +25,24 @@ variable "daily_cap_usd" {
   description = "Model spend per UTC day, all visitors together (then 503 over_budget)."
 }
 
+variable "off_topic_lockout" {
+  type        = bool
+  default     = true
+  description = "Lock visitors out after off_topic_limit off-topic questions (the testing toggle)."
+}
+
+variable "off_topic_limit" {
+  type        = number
+  default     = 3
+  description = "Off-topic questions (the triage agent's call) before a visitor is locked out."
+}
+
+variable "lockout_hours" {
+  type        = number
+  default     = 24
+  description = "How long off-topic strikes last, and so how long a lockout lasts (403 locked_out)."
+}
+
 variable "price_input_per_mtok" {
   type        = number
   default     = 0.10
@@ -47,7 +65,7 @@ variable "max_concurrency" {
 
 variable "chat_core" {
   type        = string
-  default     = "src.chat.dummy_core:DummyCore"
+  default     = "src.chat.core:AnthropicCore"
   description = "module:Class of the chat core (the dummy until the AI-engineering feature)."
 }
 

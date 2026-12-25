@@ -15,6 +15,9 @@ locals {
   # version 30 checked 2026-12-06. A newer version is a deliberate change: bump, plan, test.
   web_adapter_layer = "arn:aws:lambda:${local.region}:753240598075:layer:LambdaAdapterLayerArm64:30"
   secret_arn        = "arn:aws:ssm:${local.region}:${data.aws_caller_identity.current.account_id}:parameter${var.origin_secret_parameter}"
+  # The private bucket (infra/pipeline/main.tf). The chat reads only the gold file that
+  # src/export_chat_sets.py writes under gold/chat/ (capped by the boundary's ChatSetsRead).
+  private_bucket = "boiler-room-data-${data.aws_caller_identity.current.account_id}"
 }
 
 # Logs kept 14 days, then deleted (log storage is the cost that grows quietly).
@@ -60,7 +63,19 @@ data "aws_iam_policy_document" "chat" {
     actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"]
     resources = [aws_dynamodb_table.chat.arn]
   }
-  # No LLM access yet: the AI-engineering feature adds an LLM-key parameter or a Bedrock action.
+  statement {
+    sid       = "ReadChatSets" # SSE-S3 bucket: no kms grant needed; no ListBucket (known keys)
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${local.private_bucket}/gold/chat/*"]
+  }
+  statement {
+    sid     = "InvokeHaiku" # must stay inside the boundary (infra/account/github_chat_deployer.tf)
+    actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = [
+      "arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-haiku-*",
+      "arn:aws:bedrock:${local.region}:${data.aws_caller_identity.current.account_id}:inference-profile/eu.anthropic.claude-haiku-*",
+    ]
+  }
 }
 
 resource "aws_iam_role_policy" "chat" {
@@ -101,12 +116,16 @@ resource "aws_lambda_function" "chat" {
       CHAT_TABLE                   = aws_dynamodb_table.chat.name
       CHAT_ORIGIN_SECRET_PARAM     = var.origin_secret_parameter
       CHAT_GRAPH_BASE_URL          = "https://map.deepsets.io/graph/v1/"
+      CHAT_SETS_BUCKET             = local.private_bucket
       CHAT_RATE_PER_MINUTE         = tostring(var.rate_per_minute)
       CHAT_RATE_PER_DAY            = tostring(var.rate_per_day)
       CHAT_FEEDBACK_PER_MINUTE     = tostring(var.feedback_per_minute)
       CHAT_DAILY_CAP_USD           = tostring(var.daily_cap_usd)
       CHAT_PRICE_INPUT_PER_MTOK    = tostring(var.price_input_per_mtok)
       CHAT_PRICE_OUTPUT_PER_MTOK   = tostring(var.price_output_per_mtok)
+      CHAT_OFF_TOPIC_LOCKOUT       = var.off_topic_lockout ? "on" : "off"
+      CHAT_OFF_TOPIC_LIMIT         = tostring(var.off_topic_limit)
+      CHAT_LOCKOUT_HOURS           = tostring(var.lockout_hours)
     }
   }
 

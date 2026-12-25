@@ -23,7 +23,8 @@ async function defaultTransport(): Promise<ChatTransport> {
 export function useChat(getContext: () => ChatContext, transport?: ChatTransport) {
   const [state, dispatch] = useReducer(chatReducer, INITIAL_CHAT);
   const [blockedUntil, setBlockedUntil] = useState<number | null>(null);
-  const [resting, setResting] = useState(false);
+  // Why the chat is closed (over budget, or this visitor locked out), shown under the input.
+  const [closed, setClosed] = useState<string | null>(null);
 
   // Read by async code after awaits: refs always hold the latest value.
   const stateRef = useRef(state);
@@ -42,7 +43,12 @@ export function useChat(getContext: () => ChatContext, transport?: ChatTransport
   }, [transport]);
 
   const onError = useCallback((error: ChatError) => {
-    if (error.code === 'over_budget') setResting(true);
+    if (error.code === 'over_budget') setClosed('Chat is resting for today. The map still works.');
+    if (error.code === 'locked_out') {
+      setClosed(
+        'Chat is locked for 24 hours after repeated off-topic questions. The map still works.',
+      );
+    }
     if (error.code === 'rate_limited') {
       setBlockedUntil(Date.now() + (error.retryAfterSeconds ?? 10) * 1000);
     }
@@ -139,5 +145,5 @@ export function useChat(getContext: () => ChatContext, transport?: ChatTransport
     dispatch({ type: 'clear' });
   }, []);
 
-  return { state, send, retry, stop, rate, clear, blockedUntil, resting };
+  return { state, send, retry, stop, rate, clear, blockedUntil, closed };
 }

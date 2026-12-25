@@ -254,3 +254,29 @@ def test_ajax_end_of_listing_and_failures():
         o.parse_index_ajax('{"success": false, "message": "error"}', "BoilerRoom")
     with pytest.raises(ValueError):
         o.parse_index_ajax("[1, 2]", "BoilerRoom")
+
+
+def _listing_item(set_id: str, href: str) -> str:
+    return (
+        f'<div class="bItm action oItm" data-id="{set_id}"><div class="bTitle">'
+        f'<a href="{href}">A set</a></div></div>'
+    )
+
+
+def test_index_skips_sets_with_unsafe_ids():
+    """A set id names a storage key and a request URL: a page must not be able to choose either."""
+    html = (
+        _listing_item("good1", "/tracklist/good1/a-set-2026-01-01.html")
+        + _listing_item("../../evil", "/tracklist/x/a-set-2026-01-01.html")
+        + _listing_item("C:evil", "/tracklist/x/a-set-2026-01-01.html")
+        + _listing_item("a/b", "/tracklist/x/a-set-2026-01-01.html")
+    )
+    assert [e.site_set_id for e in o.parse_index(html, "BoilerRoom")] == ["good1"]
+
+
+@pytest.mark.parametrize(
+    "url", ["/tracklist/a:b/x.html", "/tracklist/a.b/x.html", "/tracklist//x.html"]
+)
+def test_set_ref_from_url_rejects_unsafe_ids(url):
+    with pytest.raises(ValueError):
+        o.set_ref_from_url(url, "BoilerRoom")

@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
-from src.chat.events import Usage
+from src.chat.events import UNAVAILABLE, Usage
 
 NAMESPACE = "Deepsets/Chat"
 Outcome = Literal["done", "error", "cancelled"]
@@ -51,6 +51,7 @@ def emf_line(summary: TurnSummary, cost_micros: int, now_ms: int | None = None) 
                     "Metrics": [
                         {"Name": "Turns", "Unit": "Count"},
                         {"Name": "FailedTurns", "Unit": "Count"},
+                        {"Name": "ModelUnavailable", "Unit": "Count"},
                         {"Name": "CostMicros", "Unit": "None"},
                     ],
                 }
@@ -60,6 +61,8 @@ def emf_line(summary: TurnSummary, cost_micros: int, now_ms: int | None = None) 
         # Turns that ended in an `error` event. Lambda's own Errors metric can't see these: the
         # app answers them gracefully, so the invocation itself succeeds.
         "FailedTurns": 1 if summary.outcome == "error" else 0,
+        # The model can't be used until the owner acts (credit gone, key rejected): alarm at once.
+        "ModelUnavailable": 1 if summary.error_code == UNAVAILABLE else 0,
         "CostMicros": cost_micros,
         "event": "chat_turn",
         "messageId": summary.message_id,

@@ -150,6 +150,12 @@ export const SCENARIOS: Record<string, MockScenario> = {
     headers: { 'Retry-After': '5' },
     body: '{"error":{"code":"rate_limited","message":"Too many requests"}}',
   },
+  locked: {
+    keywords: ['locked', 'off topic'],
+    status: 403,
+    headers: { 'Retry-After': '86400' },
+    body: '{"error":{"code":"locked_out","message":"Chat is locked for 24 hours."}}',
+  },
   long: { keywords: ['long', 'slow'], body: long },
   artist: DEFAULT, // anything else
 };

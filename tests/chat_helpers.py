@@ -57,7 +57,7 @@ class ScriptedCore:
         self.fail = fail
         self.cleaned_up = False
 
-    async def answer(self, turn, graph):
+    async def answer(self, turn, graph, sets=None):
         try:
             for event in self.script:
                 if self.delay:

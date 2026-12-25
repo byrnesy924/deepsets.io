@@ -275,3 +275,25 @@ def test_reparse_becomes_the_current_view(tmp_path):
     result = ryser_run.reparse(store, platform, now=lambda: NOW.replace(hour=13))
     current = store.current_view("ryser", "BoilerRoom")["sets"]
     assert list(current["run_id"]) == [result.run.run_id]
+
+
+UNSAFE_IDS = ["../../evil", "..\\\\evil", "C:evil", "a/b", "a.b", "a b", "x" * 65, ""]
+
+
+@pytest.mark.parametrize("bad_id", [i for i in UNSAFE_IDS if i])
+def test_parse_search_skips_unsafe_ids(bad_id):
+    payload = {
+        "sets": [_summary(bad_id, "Test DJ | Boiler Room: Nowhere", "Boiler Room"), *SEARCH["sets"]]
+    }
+    entries = ryser.parse_search(json.dumps(payload), ryser.SOURCES["BoilerRoom"])
+    assert [e.site_set_id for e in entries] == [SET_UUID]
+
+
+@pytest.mark.parametrize("bad_id", UNSAFE_IDS)
+def test_bronze_store_refuses_unsafe_set_ids(tmp_path, bad_id):
+    store = BronzeStore(LocalStorage(tmp_path))
+    with pytest.raises(ValueError):
+        store.put_html("ryser", bad_id, NOW, b"<html></html>")
+    with pytest.raises(ValueError):
+        store.html_keys("ryser", bad_id)
+    assert not list(tmp_path.rglob("*"))  # nothing was written, inside the root or outside it
