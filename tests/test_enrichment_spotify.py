@@ -343,3 +343,18 @@ def test_lookups_drop_name_matches_the_rule_now_rejects(tmp_path):
     ]
     sp._write_part(storage, "R", 1, client(lambda p, q: None), rows)
     assert list(sp.load_artist_lookups(storage)["artist"]) == ["Glitter"]
+
+
+def test_run_stops_starting_parts_after_the_time_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(sp, "PART_SIZE", 1)
+    ticks = iter([0.0, 0.0, 30.0, 61.0])  # deadline set at 0 + 60; checks at 0, 30, 61
+    cands = {"Skream": ["Midnight Request Line"], "Zomby": [], "Kode Nine": []}
+    m = sp.run(
+        client(_route),
+        LocalStorage(tmp_path),
+        cands,
+        silver_run_id="S",
+        max_minutes=1,
+        clock=lambda: next(ticks),
+    )
+    assert m["written"] == 2 and "time budget" in m["stopped"]

@@ -168,6 +168,18 @@ overrides), the summary reviewed for a handful of well-known artists, tests and 
 - Beatport track genres via store links (Brizm has them), if API access can be had.
 - Spotify's Developer Terms on storing and showing its data, before tags are published.
 
+## Automation (build-silver)
+`.github/workflows/build-silver.yml` runs the enrichment after the track and sets tables:
+download `s3://<private>/bronze/api/source=spotify/` → `src.enrichment.spotify --max-minutes 25`
+(new and stale artists only; the rest are due next build) → `src.enrichment.genre_tables` →
+log in to AWS again (sessions last an hour) → upload the Spotify parts (manifests last) → upload
+silver as before. Both enrichment steps are `continue-on-error`: they never block the silver
+upload. Needs the repo secrets `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` and the
+`ReadWriteSpotifyLookups` statement on `boiler-room-silver-builder`
+(`infra/pipeline/github_silver_builder.tf`). Before the first build, upload the local lookups
+once so it does not start from zero:
+`aws s3 sync data/raw/bronze/api/source=spotify/ "s3://$bucket/bronze/api/source=spotify/"`.
+
 ## Dependencies
 - `sets_table` (`src/silver_sets.py`) is on `main` since 2026-12-26.
 - The latest local silver run (2026-11-29) is legacy data with no `set_id` and no sets run.

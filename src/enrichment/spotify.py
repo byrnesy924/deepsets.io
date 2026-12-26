@@ -370,10 +370,13 @@ def run(
     *,
     silver_run_id: str,
     limit: int | None = None,
+    max_minutes: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
     overrides: dict[str, str | None] | None = None,
     run_id: str | None = None,
 ) -> dict:
-    """Look up every due candidate (up to ``limit``), writing a bronze part every PART_SIZE."""
+    """Look up every due candidate (up to ``limit``), writing a bronze part every PART_SIZE.
+    With ``max_minutes``, no new part is started after that long (a part takes ~3 minutes)."""
     run_id = run_id or make_run_id()
     overrides = overrides or {}
     todo = due(cands, load_artist_lookups(storage))
@@ -381,7 +384,12 @@ def run(
     counts: Counter = Counter()
     part, written, stopped = 0, 0, None
     try:
+        deadline = clock() + max_minutes * 60 if max_minutes else None
         for start in range(0, len(todo), PART_SIZE):
+            if deadline and clock() >= deadline:
+                stopped = f"time budget of {max_minutes} min used; the rest is due next run"
+                logger.info(stopped)
+                break
             batch: list[ArtistLookup] = []
             for name in todo[start : start + PART_SIZE]:
                 if name in overrides:
@@ -447,6 +455,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--silver-run", help="silver run id (default: latest)")
     parser.add_argument("--limit", type=int, help="look up at most this many artists")
+    parser.add_argument(
+        "--max-minutes", type=float, help="start no new part after this long (CI time budget)"
+    )
     parser.add_argument("--dry-run", action="store_true", help="count candidates; no requests")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -475,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         cands,
         silver_run_id=silver.run_id,
         limit=args.limit,
+        max_minutes=args.max_minutes,
         overrides=load_overrides(),
     )
     print(json.dumps({k: manifest[k] for k in ("runId", "written", "requests", "stopped")}))
