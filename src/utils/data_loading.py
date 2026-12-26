@@ -89,6 +89,11 @@ class ProcessedDataPaths:
         return self.dir / "web" / "graph.v1.json"
 
     @property
+    def web_sets(self) -> Path:
+        """Sets behind each artist, published next to the graph (src/web_sets.py)."""
+        return self.dir / "web" / "graph.v1.sets.json"
+
+    @property
     def web_plays(self) -> Path:
         """Folder of plays shards behind the graph's edges (src/web_plays.py)."""
         return self.dir / "web" / "plays"
@@ -277,6 +282,35 @@ def load_bronze_set_lists(
         [f"{where}/{k}" for k in keys] if hasattr(storage, "bucket") else [root / k for k in keys]
     )
     return df.reset_index(drop=True), manifests
+
+
+def load_bronze_set_details(
+    sources: list[tuple[str, str]] | None = None, root: Path | None = None, *, storage=None
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The bronze current view's ``sets`` and ``set_links`` for the silver sets table
+    (``src/silver_sets.py``), over the same ``(site, platform)`` pairs and with the same
+    de-duplication as ``load_bronze_sources`` (default: every 1001tracklists platform), so the
+    sets table holds exactly the sets of the track table built next to it. ``sets`` gains
+    ``platforms``; pairs with no committed runs are skipped."""
+    from src.scrapers.bronze_store import BronzeStore
+    from src.storage import LocalStorage
+
+    root = PATHS.raw.dir if root is None else Path(root)
+    store = BronzeStore(storage or LocalStorage(root))
+    sets, links = [], []
+    for site, platform in sources if sources is not None else tracklists_sources():
+        view = store.current_view(site, platform)
+        if view["sets"].empty:
+            continue
+        sets.append(view["sets"])
+        links.append(view["set_links"])
+    if not sets:
+        raise FileNotFoundError("No committed bronze runs to build the sets table from")
+    kept = dedupe_bronze_sets(pd.concat(sets, ignore_index=True))
+    all_links = pd.concat(links, ignore_index=True).drop(columns="run_id", errors="ignore")
+    # A set listed under two platforms has the same page, so the same links: keep one copy.
+    all_links = all_links.drop_duplicates(["set_id", "link_type", "media_id", "url"])
+    return kept, all_links[all_links["set_id"].isin(kept["set_id"])].reset_index(drop=True)
 
 
 def tracklists_sources() -> list[tuple[str, str]]:

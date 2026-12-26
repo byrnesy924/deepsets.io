@@ -42,7 +42,6 @@ adapter interface works for a site other than 1001tracklists.
 **1001tracklists scraper**
 - `status_code = -1` (line 122) forces the fallback, so discovery always reads a hand-saved
   index page. Discovery has never been automated.
-- A personal session cookie is committed to git (line 174). Remove it and treat it as leaked.
 - Failures are silent:
   - a non-200 response parses `""` into an empty DataFrame;
   - a successful retry after a 429 isn't cached;
@@ -449,6 +448,10 @@ The clean job reads the **current bronze view**, not just the newest run:
    The extra columns (`set_id`, `site`, `platform`, `set_url`) are passed through, so silver
    can deduplicate across sites and the time filter (README TODO 10) can group by set.
 4. Record every bronze `runId` read (and its manifest SHA-256) in the silver `_manifest.json`.
+5. From the same view, write the silver **`sets_table`**, one row per set of the track table
+   (with its `DJ` names, for search and joins): `sets` plus one
+   YouTube and the short link from `set_links` (`build_sets_table()` in `src/silver_sets.py`,
+   columns in `docs/data_dictionary.md`). The web map lists an artist's sets from it.
 
 The mapping lives in one function, `load_bronze_set_lists()` in `src/utils/data_loading.py`,
 next to the existing `load_raw_set_lists()`, so `clean_br_data` itself doesn't change.

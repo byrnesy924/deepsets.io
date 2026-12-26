@@ -18,8 +18,11 @@ async function errorKind(respond: () => Promise<Response>) {
 }
 
 describe('createStaticFileSource', () => {
-  it('returns the validated payload', async () => {
-    await expect(loadWith(async () => json(samplePayload()))).resolves.toEqual(samplePayload());
+  it('returns the validated payload and where it was read from', async () => {
+    await expect(loadWith(async () => json(samplePayload()))).resolves.toEqual({
+      ...samplePayload(),
+      sourceUrl: 'http://localhost/data/graph.v1.json',
+    });
   });
 
   it('maps each failure to a kind', async () => {
@@ -62,7 +65,11 @@ describe('createStaticFileSource', () => {
         [`/site/graph/v1/${graph.graphVersion}.json`]: graph,
       });
       const source = createStaticFileSource('/site/graph/v1/latest.json', fetchFn);
-      await expect(source.load(new AbortController().signal)).resolves.toEqual(graph);
+      await expect(source.load(new AbortController().signal)).resolves.toEqual({
+        ...graph,
+        // The graph file itself, not the pointer: the artist sets sit next to it.
+        sourceUrl: `http://localhost/site/graph/v1/${graph.graphVersion}.json`,
+      });
       expect(requested.map((u) => new URL(u, 'http://localhost/').pathname)).toEqual([
         '/site/graph/v1/latest.json',
         `/site/graph/v1/${graph.graphVersion}.json`,

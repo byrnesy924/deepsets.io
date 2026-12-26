@@ -604,6 +604,11 @@ per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lamb
     `runId`, `table`, `rows`, `columns`, `contentSha256` (data meaning), `dataSha256` (file
     bytes), `inputs` (raw file path relative to the repo, size, SHA-256), `gitCommit`,
     `gitDirty` (uncommitted changes under `src/`).
+  - With `--raw-source bronze` (`src.main`, or `src.refresh_web_graph` in the build-silver
+    workflow, which uploads it with the track table), also
+    `data/processed/silver/sets_table/run=<runId>/`: one row per set of the track table
+    (`DJ`, `platform`, title, event, duration, one YouTube link; `src/silver_sets.py`).
+    The exporter turns it into the artist sets file (`graph.v1.sets.json`, `src/web_sets.py`).
   - If the cleaned data equals the latest run's (`contentSha256`), nothing is written and the
     latest run is reused.
 - **Also writes (legacy, kept for the other scripts; not on the web path):**

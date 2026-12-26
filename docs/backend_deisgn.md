@@ -381,6 +381,32 @@ artists are linked.
 - The graph payload carries `playsHash` (additive to v1): a changed title or date gives a new
   `graphVersion` even if no edge changes, and the front end offers songs only when it is present.
 
+**Artist sets (implemented 2026-12-26):** an artist's Boiler Room sets, listed first in the
+details panel: the sets they DJ'd ("Sets they have played") and the sets where one of their
+tracks or remixes was played ("Sets they appear in"), each with its tracklist and, when there
+is one, a YouTube recording.
+- One static file per graph build, `graph/v1/<graphVersion>.sets.json` (locally
+  `data/graph.v1.sets.json`): the graph's own URL with `.json` replaced by `.sets.json`. Served
+  by the Worker's `/graph/*` route like the graph, immutable. Fetched the first time an artist
+  is opened and shared by every artist after that (~0.25 MB gzip for ~1,400 sets).
+- Shape: `{ schemaVersion: 1, sets: [...], played: { <node id>: [i, ...] }, appearsIn: { <node id>: [i, ...] } }`.
+  `sets` is newest first and the lists are indices into it, so they are newest first too.
+  `appearsIn` leaves out sets the artist also DJ'd. Only graph nodes are listed.
+- Set: `{ id, date, title, url, event?, duration?, youtube? }`. `id` is the bronze `set_id`;
+  `date` is `YYYY-MM-DD` or `''`; `duration` is in seconds; `url` is the 1001tracklists
+  tracklist and `youtube` a `https://www.youtube.com/watch?v=<id>` link (one per set). The front
+  end renders only links of those two forms and rejects the file otherwise.
+- Built by the exporter (`src/web_sets.py`) from the cleaned track rows (`set_id` + `DJ*`,
+  `Artist*`, `RemixOrEdit*`, so names are exactly the node ids) and the silver
+  `sets_table` (title, event, duration, YouTube link; `src/silver_sets.py`). Without
+  that table a set still has its date, DJ (as the title) and tracklist link.
+- The publisher uploads it before moving `latest.json`, and retention deletes it with its graph.
+  The graph payload carries `setsHash` (additive to v1, like `playsHash`): the publisher refuses
+  a sets file from another export, a changed title or link gives a new `graphVersion`, and the
+  front end shows the sets section only when it is present.
+- Shared sample: `docs/contract/sets.v1.sample.json` (written by `tests/test_web_sets.py`, read
+  by `web/src/datasource/setsContract.test.ts`).
+
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.
 

@@ -6,6 +6,7 @@ import { useChat } from '../chat/useChat';
 import { CHAT_URL, PLAYS_MOCKED, PLAYS_URL } from '../config';
 import type { GraphPayload } from '../datasource/contract';
 import { type PlaysSource, createApiPlaysSource } from '../datasource/playsSource';
+import { createSetsSource, setsUrlFor } from '../datasource/setsSource';
 import { buildGraph, edgeKey } from '../graph/buildGraph';
 import { type EdgeFilter, NO_FILTER, filteredNodes, isFilterActive } from '../graph/filters';
 import type { IntroPhase } from '../graph/intro';
@@ -75,6 +76,14 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
       live = false;
     };
   }, [graph, payload.graphVersion]);
+  // The artist sets file, fetched on the first artist opened; none for graphs without one.
+  const sets = useMemo(
+    () =>
+      payload.setsHash !== undefined && payload.sourceUrl !== undefined
+        ? createSetsSource(setsUrlFor(payload.sourceUrl))
+        : null,
+    [payload],
+  );
   const [filter, setFilter] = useState<EdgeFilter>(NO_FILTER);
   const [island, setIsland] = useState<number | null>(null);
   const [pathTarget, setPathTarget] = useState<string | null>(null);
@@ -302,6 +311,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
               onSelect={select}
               onClose={close}
               onOpenEdge={playsOn ? setSelectedEdge : null}
+              sets={sets}
             >
               <PathFinder
                 index={index}

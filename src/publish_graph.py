@@ -7,6 +7,7 @@ stage 5. The order is what makes it safe:
 2. skip if ``latest.json`` already names identical data          idempotent
 3. upload ``graph/v1/<graphVersion>.json`` and read it back       never point at a bad file
    and the edge plays, ``plays/v1/<graphVersion>/<shard>.json``
+   and the artist sets, ``graph/v1/<graphVersion>.sets.json``
 4. upload the layout state and manifest (private bucket)        the next export can warm-start
 5. move the pointer ``graph/v1/latest.json`` and invalidate it   the moment it goes live
 6. delete graph files beyond the newest ``KEEP_VERSIONS``         never the current or previous
@@ -42,6 +43,7 @@ from src.graph_contract import GRAPH_VERSION_RE, ContractError, load_graph, sha8
 from src.storage import LocalStorage, NoCdn, S3Storage, r2_client
 from src.utils.data_loading import PATHS
 from src.web_plays import plays_hash
+from src.web_sets import sets_hash
 
 GRAPH_PREFIX = "graph/v1/"
 POINTER_KEY = f"{GRAPH_PREFIX}latest.json"
@@ -61,6 +63,11 @@ class PublishError(RuntimeError):
 
 def graph_key(graph_version: str) -> str:
     return f"{GRAPH_PREFIX}{graph_version}.json"
+
+
+def sets_key(graph_version: str) -> str:
+    """Served by the Worker's ``/graph/*`` route like the graph (contract part 5, "Artist sets")."""
+    return f"{GRAPH_PREFIX}{graph_version}.sets.json"
 
 
 def plays_key(graph_version: str, shard: str) -> str:
@@ -129,6 +136,7 @@ def apply_retention(public, keep: int, protect: set[str]) -> list[str]:
     doomed = [v for v in versions[: max(len(versions) - keep, 0)] if v not in protect]
     for version in doomed:
         public.delete(graph_key(version))
+        public.delete(sets_key(version))
         for key in public.list(f"{PLAYS_PREFIX}{version}/"):
             public.delete(key)
     return doomed
@@ -143,6 +151,7 @@ def publish(
     private,
     cdn,
     plays: Mapping[str, bytes],
+    sets: bytes | None = None,
     keep: int = KEEP_VERSIONS,
 ) -> Result:
     """Make ``graph`` live, following the six steps in the module docstring."""
@@ -156,6 +165,8 @@ def publish(
         )
     if payload.get("playsHash") != plays_hash(plays):
         raise PublishError("the plays files don't match the graph's playsHash: export again")
+    if payload.get("setsHash") != (sets_hash(sets) if sets is not None else None):
+        raise PublishError("the sets file doesn't match the graph's setsHash: export again")
     try:
         json.loads(layout_state)
     except json.JSONDecodeError as err:
@@ -178,6 +189,8 @@ def publish(
         public.put(
             plays_key(version, shard), data, content_type=JSON, cache_control=CACHE_IMMUTABLE
         )
+    if sets is not None:
+        public.put(sets_key(version), sets, content_type=JSON, cache_control=CACHE_IMMUTABLE)
 
     # 4. The state the next export warm-starts from, and the lineage, in the private bucket.
     private.put(state_key(version, "layout_state.json"), layout_state, content_type=JSON)
@@ -295,6 +308,11 @@ def main(argv: list[str] | None = None) -> int:
                 private=private,
                 cdn=cdn,
                 plays={p.stem: p.read_bytes() for p in PATHS.processed.web_plays.glob("*.json")},
+                sets=(
+                    PATHS.processed.web_sets.read_bytes()
+                    if PATHS.processed.web_sets.is_file()
+                    else None
+                ),
             )
             print(f"{result.status}: {result.graph_version} (previous: {result.previous})")
             for version in result.deleted:

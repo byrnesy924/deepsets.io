@@ -14,6 +14,8 @@ stable when the data is refreshed; see ``src/web_layout.py``.
 Input: the latest silver run (``src/silver.py``), or ``--silver-run <runId>``; the legacy
 cleaned parquet only if no silver run exists yet. The run id is deliberately not written into
 the payload (it would change ``graphVersion`` for identical data); it goes in the graph manifest.
+Set details (title, event, YouTube link) come from the latest ``sets_table`` silver run,
+if any (``src/web_sets.py``).
 
 Run: ``uv run python -m src.export_web_graph``
   ``--fresh-communities``: recompute communities from scratch (do this every few months, as
@@ -41,6 +43,7 @@ from src.graph_contract import (  # noqa: F401 (re-exported: callers use ewg.SCH
 )
 from src.network_analytics import create_edglist
 from src.silver import describe_input, get_silver_run, git_revision, latest_silver_run
+from src.silver_sets import TABLE as SETS_TABLE
 from src.utils.data_loading import PATHS
 from src.web_communities import initial_membership, leiden_communities
 from src.web_layout import (
@@ -50,6 +53,7 @@ from src.web_layout import (
     undirected_weights,
 )
 from src.web_plays import build_plays, plays_hash
+from src.web_sets import build_sets, sets_hash
 
 COORD_BOUND = 1000.0  # positions are scaled into [-COORD_BOUND, COORD_BOUND]
 
@@ -132,6 +136,7 @@ def build_web_graph(
     communities: Communities = leiden_communities,
     source: str = "cleaned_boiler_room_data.parquet",
     generated_at: datetime | None = None,
+    set_details: pd.DataFrame | None = None,
 ) -> dict:
     """Build the contract-v1 payload from the cleaned track table. Pure apart from ``layout``
     and ``communities``.
@@ -166,6 +171,7 @@ def build_web_graph(
             index=False, name=None
         )
     ]
+    sets_file = build_sets(df, set_details, nodes["Node"])
     generated_at = (generated_at or datetime.now(UTC)).astimezone(UTC)
     payload = {
         "schemaVersion": SCHEMA_VERSION,
@@ -180,6 +186,8 @@ def build_web_graph(
         "nodes": node_records,
         "edges": edge_records,
     }
+    if sets_file is not None:  # no set_id in the legacy input: no sets section on the map
+        payload["setsHash"] = sets_hash(sets_file)
     return {"graphVersion": graph_version(generated_at, payload), **payload}
 
 
@@ -188,6 +196,7 @@ def build_graph_manifest(
     *,
     silver_run_id: str | None,
     input_record: Mapping,
+    sets_run_id: str | None = None,
     fresh_communities: bool,
     relayout: bool,
     stability: str,
@@ -201,6 +210,7 @@ def build_graph_manifest(
         "schemaVersion": payload["schemaVersion"],
         "generatedAt": payload["generatedAt"],
         "silverRunId": silver_run_id,  # None: read the legacy parquet (no silver run yet)
+        "setsRunId": sets_run_id,  # sets_table run; None: details from tracks only
         "input": dict(input_record),  # uri (relative to the repo), bytes, sha256
         "flags": {"freshCommunities": fresh_communities, "relayout": relayout},
         "stats": dict(payload["stats"]),
@@ -223,6 +233,16 @@ def write_plays(shards: Mapping[str, bytes], folder: Path) -> None:
         stale.unlink()
     for name, data in shards.items():
         (folder / f"{name}.json").write_bytes(data)
+
+
+def write_sets(data: bytes | None, path: Path) -> None:
+    """The sets file (``src/web_sets.py``); removed when this build has none, so a stale file
+    can't be published with a graph it doesn't belong to."""
+    if data is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
 
 
 def read_layout_state(path: Path) -> LayoutState | None:
@@ -288,21 +308,33 @@ def main(argv: list[str] | None = None) -> int:
         input_path = run.data_path
         print(f"Input: silver run={run.run_id}")
     df = pd.read_parquet(input_path)
+    sets_run = latest_silver_run(table=SETS_TABLE)
+    set_details = pd.read_parquet(sets_run.data_path) if sets_run else None
+    print(
+        f"Set details: {f'silver sets run={sets_run.run_id}' if sets_run else 'none (tracks only)'}"
+    )
     previous = None if args.relayout else read_layout_state(PATHS.processed.web_layout_state)
     initial = {} if args.fresh_communities else initial_membership(previous)
     layout = StableCommunityLayout(previous)
     payload = build_web_graph(
-        df, layout=layout, communities=lambda e, n: leiden_communities(e, n, initial=initial)
+        df,
+        layout=layout,
+        communities=lambda e, n: leiden_communities(e, n, initial=initial),
+        set_details=set_details,
     )
     out = PATHS.processed.web_graph
     write_web_graph(payload, out)
     write_plays(build_plays(df), PATHS.processed.web_plays)
+    write_sets(
+        build_sets(df, set_details, (n["id"] for n in payload["nodes"])), PATHS.processed.web_sets
+    )
     assert layout.state is not None
     write_layout_state(layout.state, PATHS.processed.web_layout_state)
     stability = stability_report(previous, layout.state)
     manifest = build_graph_manifest(
         payload,
         silver_run_id=run.run_id if run else None,
+        sets_run_id=sets_run.run_id if sets_run else None,
         input_record=describe_input(input_path),
         fresh_communities=args.fresh_communities,
         relayout=args.relayout,

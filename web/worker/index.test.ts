@@ -119,6 +119,14 @@ describe('serveGraph', () => {
     expect(await response.text()).toBe('');
   });
 
+  it("serves a version's artist sets file next to it", async () => {
+    const key = VERSION_KEY.replace(/\.json$/, '.sets.json');
+    const response = await get(`/${key}`, fakeBucket({ [key]: '{"sets":[]}' }), fakeCache());
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"sets":[]}');
+  });
+
   it('returns a briefly cached 404 for a missing version', async () => {
     const response = await get(
       '/graph/v1/20990101T000000Z-00000000.json',
@@ -136,6 +144,8 @@ describe('serveGraph', () => {
     '/graph/v1/../secret.json',
     '/graph/v2/latest.json',
     '/graph/v1/a/b.json',
+    '/graph/v1/x.plays.json',
+    '/graph/v1/x.sets.sets.json',
   ])('never reads R2 for a path outside graph/v1/<name>.json: %s', async (path) => {
     const bucket = fakeBucket({});
     const response = await get(path, bucket, fakeCache());

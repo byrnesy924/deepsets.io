@@ -38,8 +38,9 @@ interface Context {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-/** graph/v1/latest.json, graph/v1/<graphVersion>.json; nothing else is ever read from R2. */
-const GRAPH_PATH = /^\/graph\/v1\/[A-Za-z0-9-]+\.json$/;
+/** graph/v1/latest.json, graph/v1/<graphVersion>.json and its artist sets,
+ * graph/v1/<graphVersion>.sets.json; nothing else is ever read from R2. */
+const GRAPH_PATH = /^\/graph\/v1\/[A-Za-z0-9-]+(\.sets)?\.json$/;
 const NOT_FOUND_CACHE = 'public, max-age=10'; // brief: a version may be published any moment
 /** HIT or MISS: lets `curl -I` show whether R2 was read (Cloudflare's own header isn't set here). */
 export const CACHE_HEADER = 'X-Graph-Cache';

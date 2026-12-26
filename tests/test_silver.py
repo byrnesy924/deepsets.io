@@ -122,3 +122,27 @@ def test_local_inputs_are_recorded_relative_to_the_project(tmp_path):
 
 def test_remote_inputs_are_recorded_by_uri():
     assert silver.describe_input("s3://bucket/raw/sets.csv") == {"uri": "s3://bucket/raw/sets.csv"}
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("s3://bucket/raw/sets.csv", "s3://bucket/raw/sets.csv"),
+        ("https://user:hunter2@example.com/raw/sets.csv", "https://example.com/raw/sets.csv"),
+        ("https://token@example.com:8443/raw/sets.csv", "https://example.com:8443/raw/sets.csv"),
+        (
+            "https://b.s3.amazonaws.com/sets.csv?X-Amz-Signature=abc&X-Amz-Credential=k",
+            "https://b.s3.amazonaws.com/sets.csv",
+        ),
+        ("https://example.com/sets.csv?api_key=abc#frag", "https://example.com/sets.csv"),
+        ("file:///C:/data/sets.csv", "file:///C:/data/sets.csv"),
+        ("bronze", "bronze"),
+    ],
+)
+def test_uris_are_recorded_without_secrets(uri, expected):
+    assert silver.redact_uri(uri) == expected
+    assert silver.describe_input(uri) == {"uri": expected}
+
+
+def test_unparseable_uris_are_not_recorded_verbatim():
+    assert silver.redact_uri("https://[broken?token=abc") == "<unparseable uri>"

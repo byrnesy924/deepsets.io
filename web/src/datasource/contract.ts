@@ -39,6 +39,8 @@ const GraphPayloadSchema = v.object({
   generatedAt: v.string(),
   // Present when this build's edge plays are published (the songs feature needs it).
   playsHash: v.optional(v.string()),
+  // Present when this build's artist sets file is published next to it (contract part 5, "Artist sets").
+  setsHash: v.optional(v.string()),
   source: v.string(),
   stats: v.object({ nodes: count, edges: count, communities: count }),
   nodes: v.array(NodeSchema),
@@ -76,9 +78,14 @@ export function parsePointer(json: unknown): GraphPointer {
   return result.output;
 }
 
-/** A validated payload. `graphVersion` is always present after parsing. */
+/**
+ * A validated payload. `graphVersion` is always present after parsing. `sourceUrl` is not in
+ * the file: the loader records where it read the graph, so files published next to it (the
+ * artist sets) can be found.
+ */
 export type GraphPayload = Omit<v.InferOutput<typeof GraphPayloadSchema>, 'graphVersion'> & {
   graphVersion: string;
+  sourceUrl?: string;
 };
 
 /** Validate untrusted JSON at the boundary. Throws GraphLoadError ('version' | 'schema'). */
