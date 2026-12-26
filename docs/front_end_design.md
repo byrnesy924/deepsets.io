@@ -374,7 +374,7 @@ The legacy Graphistry pipeline keeps Louvain, so the two no longer give identica
 - **Edge-type styling in a selection:**
   - played/remixed: muted lines with arrowheads (towards the track's artist);
   - collab/b2b ("worked together"): brighter plain lines, drawn on top.
-- **Selection centring:** in the area the details panel leaves free (right panel on desktop, bottom sheet on phones; `freeArea`). This fixed a latent bug: Sigma's coordinate conversions are stale until it processes the reducer change, so the effect now calls `renderer.refresh()` first.
+- **Selection centring:** in the area the details panel leaves free (right panel on desktop, bottom sheet on phones; `freeArea`). With a phone's sheet open the Islands/Filters buttons hide and the area also starts below the search and Ask buttons, so the artist isn't centred behind them. Closing an artist or a link's songs on a phone goes straight back to the map and doesn't focus the search box (that raises the keyboard and the artist list); on desktop, closing the songs steps back to the artist. Touch-first devices (`pointer-coarse:`) get 44px targets. This fixed a latent bug: Sigma's coordinate conversions are stale until it processes the reducer change, so the effect now calls `renderer.refresh()` first.
 - **Zoom controls** (bottom left) with keyboard shortcuts `+`, `-` and `0` (fit). Reduced motion moves the camera instantly; Sigma's animations divide by a 0 duration.
 - **Loading skeleton:** faint islands and a header placeholder.
 - **Skipped (decision):** colouring more than the top 10 communities. It's fine as is for now.

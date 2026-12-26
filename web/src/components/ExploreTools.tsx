@@ -20,17 +20,19 @@ type Props = {
   /** Short status shown on the buttons: e.g. the picked island, or that filters are on. */
   islandStatus: string | null;
   filtersOn: boolean;
+  /** Extra classes from the parent (GraphExplorer hides the tools behind a phone's sheet). */
+  className?: string;
 };
 
 /** "Islands" and "Filters" buttons under the search box; each opens its panel (one at a time). */
-export function ExploreTools({ islands, filters, islandStatus, filtersOn }: Props) {
+export function ExploreTools({ islands, filters, islandStatus, filtersOn, className = '' }: Props) {
   const [tab, setTab] = useState<Tab | null>(null);
   const panelId = useId();
   const toggle = (next: Tab) => setTab((current) => (current === next ? null : next));
 
   return (
     <div
-      className={`mt-2 flex max-h-[calc(100dvh-15.5rem)] flex-col overflow-hidden rounded-lg border border-border bg-surface/95 shadow-lg backdrop-blur ${tab === null ? 'max-sm:w-fit' : ''}`}
+      className={`mt-2 flex max-h-[calc(100dvh-15.5rem)] flex-col overflow-hidden rounded-lg border border-border bg-surface/95 shadow-lg backdrop-blur ${tab === null ? 'max-sm:w-fit' : ''} ${className}`}
     >
       <div className="grid shrink-0 grid-cols-2 text-sm max-sm:flex">
         <TabButton

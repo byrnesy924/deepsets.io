@@ -35,6 +35,8 @@ type Props = {
   onSelect: (id: string | null) => void;
   /** Element covering part of the canvas (the details panel), so focus centres beside it. */
   panelRef: RefObject<HTMLElement | null>;
+  /** The search and tool buttons over the map's top edge: on phones, a bottom sheet's free area starts below them. */
+  controlsRef?: RefObject<HTMLElement | null>;
   filter: EdgeFilter;
   /** Community picked in the island list (null: none). */
   island: number | null;
@@ -84,6 +86,7 @@ export function GraphCanvas({
   selectedId,
   onSelect,
   panelRef,
+  controlsRef,
   filter,
   island,
   path,
@@ -145,7 +148,12 @@ export function GraphCanvas({
     const position = renderer.viewportToFramedGraph(renderer.graphToViewport(focus));
     const camera = renderer.getCamera();
     const panel = panelRef.current?.getBoundingClientRect() ?? null;
-    const free = freeArea(container.getBoundingClientRect(), panel);
+    const free = freeArea(
+      container.getBoundingClientRect(),
+      panel,
+      undefined,
+      controlsRef?.current?.getBoundingClientRect() ?? null,
+    );
     const p1 = renderer.graphToViewport({ x: box.minX, y: box.minY });
     const p2 = renderer.graphToViewport({ x: box.maxX, y: box.maxY });
     const { width, height } = renderer.getDimensions();

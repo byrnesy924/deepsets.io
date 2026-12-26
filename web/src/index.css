@@ -39,6 +39,22 @@ body {
   font-family: var(--font-sans);
 }
 
+/* The page never scrolls (the app fills the screen), so don't let a downward drag on the map
+   pull-to-refresh it or bounce on touch devices. */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+/* Tapping a control twice quickly (zoom in, zoom in) would otherwise zoom the page. Taps and
+   pinch zoom still work. */
+button,
+summary,
+label,
+[role='option'] {
+  touch-action: manipulation;
+}
+
 /* iOS Safari zooms the whole page into any text field under 16px when it is focused, and stays
    zoomed. On touch and narrow screens every field is 16px, so the page never changes size.
    Unlayered on purpose: it must beat Tailwind's text-sm, which lives in a cascade layer. Pinch

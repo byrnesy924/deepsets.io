@@ -34,12 +34,15 @@ export function FilterPanel({ graph, filter, onChange, shown }: Props) {
           Link types
         </legend>
         {EDGE_TYPE_NAMES.map((type) => (
-          <label key={type} className="flex cursor-pointer items-center gap-2">
+          <label
+            key={type}
+            className="flex cursor-pointer items-center gap-2 pointer-coarse:min-h-11"
+          >
             <input
               type="checkbox"
               checked={filter.types.has(type)}
               onChange={() => toggle(type)}
-              className="size-4 accent-accent"
+              className="size-4 accent-accent pointer-coarse:size-5"
             />
             <span className="flex-1">{EDGE_TYPES[type].label}</span>
             <span className="text-xs text-muted tabular-nums">{counts[type].toLocaleString()}</span>
@@ -64,7 +67,7 @@ export function FilterPanel({ graph, filter, onChange, shown }: Props) {
             value={filter.minWeight}
             aria-valuetext={`${filter.minWeight} ${filter.minWeight === 1 ? 'time' : 'times'}`}
             onChange={(e) => onChange({ ...filter, minWeight: Number(e.target.value) })}
-            className="flex-1 accent-accent"
+            className="flex-1 accent-accent pointer-coarse:h-10"
           />
           <span className="w-14 text-right tabular-nums">
             {filter.minWeight} {filter.minWeight === 1 ? 'time' : 'times'}
@@ -82,7 +85,7 @@ export function FilterPanel({ graph, filter, onChange, shown }: Props) {
           type="button"
           onClick={() => onChange(NO_FILTER)}
           disabled={shown === null}
-          className="rounded px-1.5 py-0.5 text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent disabled:text-muted disabled:no-underline"
+          className="rounded px-1.5 py-0.5 text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent disabled:text-muted disabled:no-underline pointer-coarse:px-3 pointer-coarse:py-3"
         >
           Reset
         </button>

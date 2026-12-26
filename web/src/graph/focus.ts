@@ -65,14 +65,25 @@ export type Rect = { left: number; top: number; width: number; height: number };
 /**
  * The part of the graph container a panel doesn't cover, in container pixels, so a selection
  * can be centred where it is actually visible. Handles the details panel on the right (desktop)
- * or along the bottom (phones).
+ * or along the bottom (phones). On phones the search and tool buttons span the top, so with a
+ * bottom sheet the free area also starts below `controls`; otherwise the selection lands behind them.
  */
-export function freeArea(container: Rect, panel: Rect | null, gap = 12): Rect {
+export function freeArea(
+  container: Rect,
+  panel: Rect | null,
+  gap = 12,
+  controls: Rect | null = null,
+): Rect {
   const full = { left: 0, top: 0, width: container.width, height: container.height };
   if (panel === null) return full;
   // A wide panel is a bottom sheet (phones); a narrow one sits on the right (desktop).
   if (panel.width >= container.width * 0.6) {
-    return { ...full, height: Math.max(0, panel.top - container.top - gap) };
+    const bottom = Math.max(0, panel.top - container.top - gap);
+    const top =
+      controls === null ? 0 : Math.max(0, controls.top + controls.height - container.top + gap);
+    // If the two leave no room, ignore the controls: a cramped view beats none.
+    if (top >= bottom) return { ...full, height: bottom };
+    return { ...full, top, height: bottom - top };
   }
   return { ...full, width: Math.max(0, panel.left - container.left - gap) };
 }

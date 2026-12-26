@@ -97,7 +97,7 @@ function ControlButton({
       aria-label={label}
       aria-keyshortcuts={shortcut}
       title={`${label} (${shortcut})`}
-      className="grid size-9 place-items-center text-muted not-last:border-b not-last:border-border hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+      className="grid size-9 place-items-center pointer-coarse:size-11 text-muted not-last:border-b not-last:border-border hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
     >
       <svg
         aria-hidden

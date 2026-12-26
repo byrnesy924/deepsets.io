@@ -11,7 +11,7 @@ export function ThemeToggle({ theme, onToggle }: Props) {
       onClick={onToggle}
       aria-label={`Switch to ${next} theme`}
       title={`Switch to ${next} theme`}
-      className="grid size-8 place-items-center rounded-md text-muted hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+      className="grid size-8 place-items-center rounded-md pointer-coarse:-my-1.5 pointer-coarse:size-11 text-muted hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
     >
       <svg
         aria-hidden
