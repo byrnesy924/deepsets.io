@@ -4,7 +4,7 @@
 # can't touch the live layout state.
 #   trust policy       WHO may assume this role?   the publisher's: this repo's `production` environment
 #   permission policy  WHAT may they then do?      read bronze runs and silver, write silver;
-#                                                  read and add Spotify lookups (genre enrichment)
+#                                                  read and add Spotify / Discogs lookups (enrichment)
 
 resource "aws_iam_role" "silver_builder" {
   name        = "boiler-room-silver-builder"
@@ -34,14 +34,16 @@ data "aws_iam_policy_document" "silver_builder" {
     ]
   }
 
-  # Genre enrichment (docs/enrichment_design.md): the Spotify answers are bronze of their own,
-  # read to skip artists already looked up and added to by each build. Only this source's
-  # prefix: the role still can't touch the scraped pages or runs. No delete: runs are kept.
+  # Genre enrichment (docs/enrichment_design.md): the Spotify and Discogs answers are bronze of
+  # their own, read to skip what was already looked up and added to by each build. Only these
+  # sources' prefixes: the role still can't touch the scraped pages or runs. No delete: runs
+  # are kept.
   statement {
-    sid     = "ReadWriteSpotifyLookups"
+    sid     = "ReadWriteEnrichmentLookups"
     actions = ["s3:GetObject", "s3:PutObject"]
     resources = [
       "${aws_s3_bucket.private.arn}/bronze/api/source=spotify/*",
+      "${aws_s3_bucket.private.arn}/bronze/api/source=discogs/*",
     ]
   }
 

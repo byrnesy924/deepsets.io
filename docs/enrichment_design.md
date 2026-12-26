@@ -138,11 +138,23 @@ the backend doc already suggests for extra chat data, so the graph payload stays
 About 8.5k searches + ~170 bulk calls on the first run, ~75 minutes at 2 requests/second, no
 cost. `--limit 200` first to check match quality.
 
-## Phase 2: Discogs
-Per track, not per artist: search `artist` + `track` (type `release`), check the result, keep
-the release's `genre` and `style` lists. 60 requests/minute, so ~14k tracks take about 4 hours
-on the first run; runs resume from bronze. The legacy `discogs_search_cache.json` may be reused
-to seed it if its keys can be mapped to silver tracks (to check).
+## Phase 2: Discogs (**built**: `src/enrichment/discogs.py`, `tests/test_enrichment_discogs.py`)
+Per unique track (`Artist - TrackName` in silver; 23,574 on run `20261226T142320Z`), one
+`/database/search` with `artist` = first credited artist, `track` = title, `type=release`. A
+result counts when the release's artist (its title before ` - `, Discogs' `(2)` numbering
+ignored) is one of the track's credited artists or remixers (`release_artist`); else the first
+"Various" release (`compilation`). The search result carries `genre`, `style` and `year`, so
+no release is fetched: one request per track, ~1/s (Discogs: 60/minute), ~7 hours first run.
+
+Who: new tracks (most played first), then no-match older than 60 ± 10 days, then matches older
+than 365 ± 61 days. Bronze: `bronze/api/source=discogs/`, parts of 100 tracks. CLI:
+`uv run python -m src.enrichment.discogs [--limit N] [--max-minutes M] [--dry-run]`.
+Joined by `genre_tables` as `genres_discogs` / `styles_discogs` (tracks),
+`track_{genre,style}_counts_discogs` (sets, artists) and `played_{genre,style}_counts_discogs`
+(artists, as DJ). Discogs' genre is nearly always "Electronic": the styles carry the detail.
+
+Not done: reusing the legacy `discogs_search_cache.json` (its keys are legacy names, and it
+holds genres only), checking a match against the release's tracklist (one more request).
 
 ## Code
 - `src/enrichment/spotify.py` (**built**, `tests/test_enrichment_spotify.py`): candidates,
@@ -176,15 +188,17 @@ overrides), the summary reviewed for a handful of well-known artists, tests and 
 
 ## Automation (build-silver)
 `.github/workflows/build-silver.yml` runs the enrichment after the track and sets tables:
-download `s3://<private>/bronze/api/source=spotify/` → `src.enrichment.spotify --max-minutes 25`
-(new and stale artists only; the rest are due next build) → `src.enrichment.genre_tables` →
-log in to AWS again (sessions last an hour) → upload the Spotify parts (manifests last) → upload
-silver as before. Both enrichment steps are `continue-on-error`: they never block the silver
-upload. Needs the repo secrets `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` and the
-`ReadWriteSpotifyLookups` statement on `boiler-room-silver-builder`
-(`infra/pipeline/github_silver_builder.tf`). Before the first build, upload the local lookups
-once so it does not start from zero:
-`aws s3 sync data/raw/bronze/api/source=spotify/ "s3://$bucket/bronze/api/source=spotify/"`.
+download `s3://<private>/bronze/api/source={spotify,discogs}/` → `src.enrichment.spotify` and
+`src.enrichment.discogs` side by side, each `--max-minutes 25` (new and stale only; the rest is
+due next build) → `src.enrichment.genre_tables` → log in to AWS again (sessions last an hour) →
+upload both sources' parts (manifests last) → upload silver as before. The enrichment steps are
+`continue-on-error`: they never block the silver upload. Needs the secrets `SPOTIFY_CLIENT_ID`,
+`SPOTIFY_CLIENT_SECRET`, `DISCOGS_USER_TOKEN` and the `ReadWriteEnrichmentLookups` statement on
+`boiler-room-silver-builder` (`infra/pipeline/github_silver_builder.tf`). A build gets through
+~1,400 Discogs tracks and ~1,600 new Spotify artists; run the first full lookups locally and
+upload them once, per source:
+`aws s3 sync data/raw/bronze/api/source=<source>/ "s3://$bucket/bronze/api/source=<source>/"`
+(parts first, then `--exclude "*" --include "*manifest.json"`).
 
 ## Dependencies
 - `sets_table` (`src/silver_sets.py`) is on `main` since 2026-12-26.

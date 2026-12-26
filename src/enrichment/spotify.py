@@ -24,18 +24,14 @@ empty ID means never match) win over search.
 from __future__ import annotations
 
 import argparse
-import gzip
-import hashlib
-import io
 import json
 import logging
 import os
 import re
 import time
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -43,6 +39,8 @@ import pandas as pd
 import requests
 from dotenv import load_dotenv
 
+from src.enrichment.bronze import read_parts, write_part
+from src.enrichment.matching import _fold, artists_match, spread_days, titles_match
 from src.silver import get_silver_run, latest_silver_run, make_run_id
 from src.storage import LocalStorage, Storage
 from src.utils.data_loading import PATHS
@@ -68,49 +66,6 @@ REFRESH_DAYS = 90
 RETRY_DAYS = 30
 
 NAME_COLUMNS = re.compile(r"^(Artist|DJ|RemixOrEdit)\d+$")
-
-
-# --- Matching -------------------------------------------------------------------------------
-
-
-def _fold(text: str) -> str:
-    """Lower case, accents removed, ``&`` read as ``and``, punctuation to spaces."""
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
-    text = re.sub(r"\s*&\s*", " and ", text)
-    text = re.sub(r"[^\w\s]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def artist_keys(name: str) -> set[str]:
-    """Forms of an artist name that count as the same artist: as folded, without a leading
-    "the", and without a trailing disambiguation such as "(NL)" or "(UK)"."""
-    base = name.strip()
-    forms = {base, re.sub(r"\s*\([^)]*\)\s*$", "", base)}
-    keys = {_fold(f) for f in forms if f}
-    keys |= {k[4:] for k in keys if k.startswith("the ")}
-    return {k for k in keys if k}
-
-
-def artists_match(a: str, b: str) -> bool:
-    return bool(artist_keys(a) & artist_keys(b))
-
-
-_VERSION_TAIL = re.compile(r"\s+-\s+.*$")  # Spotify's "Title - Extended Mix" / "- Remastered"
-_BRACKETS = re.compile(r"[\(\[][^\)\]]*[\)\]]")
-_FEAT = re.compile(r"\b(feat|ft|featuring)\b.*$")
-
-
-def title_key(title: str) -> str:
-    """A title without versions, bracketed parts and featured artists."""
-    text = _VERSION_TAIL.sub("", title.strip())
-    text = _BRACKETS.sub(" ", text)
-    return _FEAT.sub("", _fold(text)).strip()
-
-
-def titles_match(a: str, b: str) -> bool:
-    ka, kb = title_key(a), title_key(b)
-    return bool(ka) and ka == kb
 
 
 # --- HTTP -----------------------------------------------------------------------------------
@@ -157,11 +112,11 @@ class SpotifyClient:
     def get(self, path: str, params: dict) -> dict | None:
         """The JSON body, or None for a 4xx other than 401/429 (bad query, unknown id)."""
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            if self._token is None or time.monotonic() >= self._token_expires:
-                self._refresh_token()
             self._wait()
             self.requests_made += 1
             try:
+                if self._token is None or time.monotonic() >= self._token_expires:
+                    self._refresh_token()  # retried like any request: it can time out too
                 resp = self.session.get(
                     f"{API}{path}",
                     params=params,
@@ -315,19 +270,10 @@ def load_overrides(path: Path = OVERRIDES) -> dict[str, str | None]:
     return {r.artist.strip(): (r.spotify_artist_id.strip() or None) for r in df.itertuples()}
 
 
-def _part_keys(storage: Storage) -> list[str]:
-    return [k for k in storage.list(f"{PREFIX}/") if k.endswith("-artists.parquet")]
-
-
 def load_artist_lookups(storage: Storage) -> pd.DataFrame:
     """The newest answer per artist across every run and part (empty frame if none). Name-only
     matches that ``name_search_ok`` now rejects are left out, so they are looked up again."""
-    frames = [pd.read_parquet(io.BytesIO(storage.get(k) or b"")) for k in _part_keys(storage)]
-    if not frames:
-        return pd.DataFrame(columns=[f.name for f in ArtistLookup.__dataclass_fields__.values()])
-    df = pd.concat(frames, ignore_index=True)
-    df["fetched_at"] = pd.to_datetime(df["fetched_at"], utc=True, format="ISO8601")
-    df = df.sort_values("fetched_at").drop_duplicates("artist", keep="last")
+    df = read_parts(storage, PREFIX, "artists", ArtistLookup, key="artist")
     stale_rule = (df["match_method"] == "name_search") & ~df["artist"].map(name_search_ok)
     return df[~stale_rule].reset_index(drop=True)
 
@@ -337,10 +283,7 @@ SPREAD = 1 / 6  # windows vary by up to ±1/6 per artist: 90 ± 15 days, 30 ± 5
 
 
 def _spread_days(name: str, window: int) -> float:
-    """A fixed offset per artist (from a hash of the name, so it is the same on every run), so
-    answers fetched on the same day do not all go stale on the same day."""
-    unit = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:4], "big") / 2**32
-    return (unit * 2 - 1) * window * SPREAD
+    return spread_days(name, window, SPREAD)
 
 
 @dataclass(frozen=True)
@@ -382,17 +325,7 @@ def due(names: Iterable[str], known: pd.DataFrame, now: datetime | None = None) 
 
 
 def _write_part(storage: Storage, run_id: str, part: int, client: SpotifyClient, rows) -> None:
-    base = f"{PREFIX}/run={run_id}/part-{part:04d}"
-    lines = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in client.responses)
-    storage.put(
-        f"{base}-responses.jsonl.gz",
-        gzip.compress(lines.encode("utf-8")),
-        content_type="application/gzip",
-    )
-    buf = io.BytesIO()
-    pd.DataFrame([asdict(r) for r in rows]).to_parquet(buf, index=False)
-    storage.put(f"{base}-artists.parquet", buf.getvalue(), content_type="application/parquet")
-    client.responses.clear()
+    write_part(storage, PREFIX, run_id, part, client.responses, rows, "artists")
 
 
 def _first_answer(
@@ -465,6 +398,9 @@ def run(
     except SpotifyThrottled as e:
         stopped = str(e)
         logger.warning("stopped: Spotify throttled (%s); %d artists kept", e, written)
+    except requests.RequestException as e:  # gave up on one request: keep the finished parts
+        stopped = f"{type(e).__name__}: {e}"
+        logger.warning("stopped: %s; %d artists kept", stopped, written)
     manifest = {
         "source": SOURCE,
         "runId": run_id,

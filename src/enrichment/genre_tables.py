@@ -9,6 +9,7 @@ Genres come at three levels and every level is joined onto every table (docs/enr
 level      source                          where it comes from
 =========  ==============================  ==========================================
 track      ``1001`` (the site's label)     track table ``Genre``
+track      ``discogs`` (release tags)      ``src.enrichment.discogs`` lookups
 set        ``1001`` (the set page's tags)  ``sets_table.genres`` (``|``-joined)
 artist     ``spotify``                     ``src.enrichment.spotify`` lookups
 =========  ==============================  ==========================================
@@ -47,8 +48,20 @@ _ARTIST = re.compile(r"^Artist\d+$")
 _REMIXER = re.compile(r"^RemixOrEdit\d+$")
 _DJ = re.compile(r"^DJ\d+$")
 
-TRACK_COLUMNS = ("genre_1001", "set_genres_1001", "artist_genres_spotify")
-SET_COLUMNS = ("track_genre_counts_1001", "artist_genre_counts_spotify", "dj_genres_spotify")
+TRACK_COLUMNS = (
+    "genre_1001",
+    "set_genres_1001",
+    "artist_genres_spotify",
+    "genres_discogs",
+    "styles_discogs",
+)
+SET_COLUMNS = (
+    "track_genre_counts_1001",
+    "artist_genre_counts_spotify",
+    "dj_genres_spotify",
+    "track_genre_counts_discogs",
+    "track_style_counts_discogs",
+)
 ARTIST_COLUMNS = (
     "artist",
     "roles",
@@ -65,7 +78,13 @@ ARTIST_COLUMNS = (
     "track_set_genre_counts_1001",
     "played_genre_counts_1001",
     "set_genre_counts_1001",
+    "track_genre_counts_discogs",
+    "track_style_counts_discogs",
+    "played_genre_counts_discogs",
+    "played_style_counts_discogs",
 )
+
+EMPTY = ([], [])  # (genres, styles) for a track Discogs did not match
 
 
 # --- Helpers --------------------------------------------------------------------------------
@@ -116,6 +135,28 @@ def spotify_genres(lookups: pd.DataFrame) -> dict[str, list[str]]:
     return {r.artist: [t for g in r.genres if (t := tag(g))] for r in matched.itertuples()}
 
 
+def discogs_tags(lookups: pd.DataFrame | None) -> dict[str, tuple[list[str], list[str]]]:
+    """Track key (``Artist - TrackName``) -> (genres, styles), for matched Discogs lookups."""
+    if lookups is None or lookups.empty:
+        return {}
+    matched = lookups[lookups["status"] == "matched"]
+    return {
+        r.track_key: (
+            [t for g in r.genres if (t := tag(g))],
+            [t for g in r.styles if (t := tag(g))],
+        )
+        for r in matched.itertuples()
+    }
+
+
+def _track_key(row: pd.Series) -> str | None:
+    """As ``src.enrichment.discogs.track_key``: ``Artist - TrackName``, trimmed."""
+    artist, track = row.get("Artist"), row.get("TrackName")
+    if pd.isna(artist) or pd.isna(track) or not str(artist).strip() or not str(track).strip():
+        return None
+    return f"{str(artist).strip()} - {str(track).strip()}"
+
+
 def _set_genres(sets: pd.DataFrame | None) -> dict[str, list[str]]:
     if sets is None or sets.empty:
         return {}
@@ -126,12 +167,17 @@ def _set_genres(sets: pd.DataFrame | None) -> dict[str, list[str]]:
 
 
 def enrich_tracks(
-    tracks: pd.DataFrame, sets: pd.DataFrame | None, spotify: Mapping[str, list[str]]
+    tracks: pd.DataFrame,
+    sets: pd.DataFrame | None,
+    spotify: Mapping[str, list[str]],
+    discogs: Mapping[str, tuple[list[str], list[str]]] | None = None,
 ) -> pd.DataFrame:
     """The track table plus ``genre_1001`` (the row's own label), ``set_genres_1001`` (its
     set's tags; empty without ``set_id``) and ``artist_genres_spotify`` (the union over the
-    credited artists and remixers, in credit order)."""
+    credited artists and remixers, in credit order); ``genres_discogs`` / ``styles_discogs``
+    are the matched release's."""
     out = tracks.copy()
+    discogs = discogs or {}
     credited = _cols(out, _ARTIST) + _cols(out, _REMIXER)
     by_set = _set_genres(sets)
     out["genre_1001"] = out["Genre"].map(tag) if "Genre" in out else None
@@ -142,6 +188,9 @@ def enrich_tracks(
     out["artist_genres_spotify"] = [
         _union(spotify.get(n, []) for n in _names(row, credited)) for _, row in out.iterrows()
     ]
+    found = [discogs.get(_track_key(row), EMPTY) for _, row in out.iterrows()]
+    out["genres_discogs"] = [list(g) for g, _ in found]
+    out["styles_discogs"] = [list(st) for _, st in found]
     return out
 
 
@@ -149,12 +198,19 @@ def enrich_tracks(
 
 
 def enrich_sets(
-    sets: pd.DataFrame, tracks: pd.DataFrame, spotify: Mapping[str, list[str]]
+    sets: pd.DataFrame,
+    tracks: pd.DataFrame,
+    spotify: Mapping[str, list[str]],
+    discogs: Mapping[str, tuple[list[str], list[str]]] | None = None,
 ) -> pd.DataFrame:
     """The sets table plus ``track_genre_counts_1001`` (the labels of its tracks),
     ``artist_genre_counts_spotify`` (the genres of each credited artist, per track played) and
-    ``dj_genres_spotify`` (the union over the set's DJs)."""
+    ``dj_genres_spotify`` (the union over the set's DJs), and Discogs genre and style counts
+    over its tracks."""
     out = sets.copy()
+    discogs = discogs or {}
+    dg_genres: dict[str, list[str]] = {}
+    dg_styles: dict[str, list[str]] = {}
     credited = _cols(tracks, _ARTIST) + _cols(tracks, _REMIXER)
     track_tags: dict[str, list[str]] = {}
     artist_tags: dict[str, list[str]] = {}
@@ -166,12 +222,17 @@ def enrich_sets(
             track_tags.setdefault(sid, []).append(t)
         play = _union(spotify.get(n, []) for n in _names(row, credited))
         artist_tags.setdefault(sid, []).extend(play)
+        g, st = discogs.get(_track_key(row), EMPTY)
+        dg_genres.setdefault(sid, []).extend(g)
+        dg_styles.setdefault(sid, []).extend(st)
     djs = _cols(out, _DJ)
     out["track_genre_counts_1001"] = out["set_id"].map(lambda s: counts(track_tags.get(s, [])))
     out["artist_genre_counts_spotify"] = out["set_id"].map(lambda s: counts(artist_tags.get(s, [])))
     out["dj_genres_spotify"] = [
         _union(spotify.get(n, []) for n in _names(row, djs)) for _, row in out.iterrows()
     ]
+    out["track_genre_counts_discogs"] = out["set_id"].map(lambda s: counts(dg_genres.get(s, [])))
+    out["track_style_counts_discogs"] = out["set_id"].map(lambda s: counts(dg_styles.get(s, [])))
     return out
 
 
@@ -179,7 +240,10 @@ def enrich_sets(
 
 
 def build_artist_table(
-    tracks: pd.DataFrame, sets: pd.DataFrame | None, lookups: pd.DataFrame | None
+    tracks: pd.DataFrame,
+    sets: pd.DataFrame | None,
+    lookups: pd.DataFrame | None,
+    discogs: Mapping[str, tuple[list[str], list[str]]] | None = None,
 ) -> pd.DataFrame:
     """One row per name in ``Artist0..n``, ``RemixOrEdit0..n`` and ``DJ0..n``.
 
@@ -188,7 +252,11 @@ def build_artist_table(
     - ``played_genre_counts_1001``: labels of the tracks they played as DJ;
       ``set_genre_counts_1001``: the tags of the sets they played.
     - ``genres_spotify``: their own Spotify genres.
+    - ``track_*_counts_discogs`` / ``played_*_counts_discogs``: Discogs genres and styles over
+      the same plays as the 1001tracklists counts.
     """
+    discogs = discogs or {}
+    dg: dict[str, dict[str, list[str]]] = {}  # column -> name -> tags
     artist_cols, remix_cols, dj_cols = (_cols(tracks, p) for p in (_ARTIST, _REMIXER, _DJ))
     by_set = _set_genres(sets)
     has_sets = "set_id" in tracks
@@ -204,7 +272,8 @@ def build_artist_table(
         label = tag(row.get("Genre"))
         sid = row.get("set_id") if has_sets else None
         set_key = sid if has_sets and pd.notna(sid) else f"{row.get('DJ')}|{row.get('Date')}"
-        track_key = f"{row.get('Artist')} - {row.get('TrackName')}"
+        track_key = _track_key(row) or f"{row.get('Artist')} - {row.get('TrackName')}"
+        d_genres, d_styles = discogs.get(_track_key(row), EMPTY)
         for role, cols in (("artist", artist_cols), ("remixer", remix_cols)):
             for name in _names(row, cols):
                 roles.setdefault(name, set()).add(role)
@@ -214,11 +283,15 @@ def build_artist_table(
             if label:
                 made_tags.setdefault(name, []).append(label)
             made_set_tags.setdefault(name, []).extend(by_set.get(set_key, []))
+            dg.setdefault("track_genre_counts_discogs", {}).setdefault(name, []).extend(d_genres)
+            dg.setdefault("track_style_counts_discogs", {}).setdefault(name, []).extend(d_styles)
         for name in _names(row, dj_cols):
             roles.setdefault(name, set()).add("dj")
             dj_sets.setdefault(name, {})[set_key] = row.get("Date")
             if label:
                 played_tags.setdefault(name, []).append(label)
+            dg.setdefault("played_genre_counts_discogs", {}).setdefault(name, []).extend(d_genres)
+            dg.setdefault("played_style_counts_discogs", {}).setdefault(name, []).extend(d_styles)
 
     found = {}
     if lookups is not None and not lookups.empty:
@@ -246,6 +319,7 @@ def build_artist_table(
                 "track_set_genre_counts_1001": counts(made_set_tags.get(name, [])),
                 "played_genre_counts_1001": counts(played_tags.get(name, [])),
                 "set_genre_counts_1001": counts(t for k in played for t in by_set.get(k, [])),
+                **{col: counts(dg.get(col, {}).get(name, [])) for col in ARTIST_COLUMNS[-4:]},
             }
         )
     return pd.DataFrame(rows, columns=list(ARTIST_COLUMNS))
@@ -282,15 +356,21 @@ def artist_quality(df: pd.DataFrame, previous_rows: int | None = None) -> list[d
 
 
 def build_all(
-    tracks: pd.DataFrame, sets: pd.DataFrame | None, lookups: pd.DataFrame | None
+    tracks: pd.DataFrame,
+    sets: pd.DataFrame | None,
+    lookups: pd.DataFrame | None,
+    discogs_lookups: pd.DataFrame | None = None,
 ) -> dict[str, pd.DataFrame]:
+    """The three tables from the silver track and sets tables, the Spotify artist lookups and
+    the Discogs track lookups (either may be missing or empty)."""
     spotify = spotify_genres(lookups)
+    discogs = discogs_tags(discogs_lookups)
     out = {
-        TRACKS_TABLE: enrich_tracks(tracks, sets, spotify),
-        ARTIST_TABLE: build_artist_table(tracks, sets, lookups),
+        TRACKS_TABLE: enrich_tracks(tracks, sets, spotify, discogs),
+        ARTIST_TABLE: build_artist_table(tracks, sets, lookups, discogs),
     }
     if sets is not None:
-        out[SETS_TABLE] = enrich_sets(sets, tracks, spotify)
+        out[SETS_TABLE] = enrich_sets(sets, tracks, spotify, discogs)
     return out
 
 
@@ -316,7 +396,8 @@ def summary(tables: dict[str, pd.DataFrame]) -> str:
     lines = [
         f"tracks: {len(t)} rows; 1001 label {t['genre_1001'].notna().mean():.0%}, "
         f"set tags {(t['set_genres_1001'].map(len) > 0).mean():.0%}, "
-        f"spotify artist genres {(t['artist_genres_spotify'].map(len) > 0).mean():.0%}",
+        f"spotify artist genres {(t['artist_genres_spotify'].map(len) > 0).mean():.0%}, "
+        f"discogs styles {(t['styles_discogs'].map(len) > 0).mean():.0%}",
         f"artists: {len(a)}; spotify genres {(a['genres_spotify'].map(len) > 0).mean():.0%}, "
         f"any 1001 track label {(a['track_genre_counts_1001'].map(len) > 0).mean():.0%}",
     ]
@@ -329,11 +410,14 @@ def summary(tables: dict[str, pd.DataFrame]) -> str:
     return "\n".join(lines)
 
 
-def _load_lookups() -> pd.DataFrame:
+def _load_lookups() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(Spotify artist lookups, Discogs track lookups) from local bronze."""
+    from src.enrichment.discogs import load_track_lookups
     from src.enrichment.spotify import load_artist_lookups
     from src.storage import LocalStorage
 
-    return load_artist_lookups(LocalStorage(PATHS.raw.dir))
+    storage = LocalStorage(PATHS.raw.dir)
+    return load_artist_lookups(storage), load_track_lookups(storage)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -361,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"sets run {s_run.run_id} has {len(stray)} sets not in track run "
                 f"{t_run.run_id}: pass matching --tracks-run/--sets-run"
             )
-    tables = build_all(tracks, sets, _load_lookups())
+    tables = build_all(tracks, sets, *_load_lookups())
     print(f"track run={t_run.run_id}, sets run={s_run.run_id if s_run else None}")
     print(summary(tables))
     if args.dry_run:

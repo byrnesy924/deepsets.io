@@ -429,3 +429,33 @@ def test_refresh_searches_again_when_spotify_drops_the_id(tmp_path):
         sp.load_artist_lookups(storage).set_index("artist").loc["Skream", "spotify_artist_id"]
         == "s1"
     )
+
+
+def test_a_token_timeout_is_retried():
+    import requests
+
+    session = FakeSession(lambda p, q: FakeResp(200, {"ok": 1}))
+    real_post, calls = session.post, {"n": 0}
+
+    def flaky_post(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise requests.ReadTimeout("token endpoint slow")
+        return real_post(*a, **k)
+
+    session.post = flaky_post
+    c = sp.SpotifyClient("id", "secret", session=session, pause=0, sleep=lambda s: None)
+    assert c.get("/x", {}) == {"ok": 1}
+    assert calls["n"] == 2
+
+
+def test_run_stops_cleanly_when_a_request_keeps_failing(tmp_path):
+    import requests
+
+    def route(path, params):
+        raise requests.ConnectionError("down")
+
+    storage = LocalStorage(tmp_path)
+    m = sp.run(client(route), storage, {"Skream": ["Midnight"]}, silver_run_id="S", run_id="R")
+    assert m["written"] == 0 and "gave up" in m["stopped"]
+    assert f"{sp.PREFIX}/run=R/manifest.json" in storage.list(sp.PREFIX)

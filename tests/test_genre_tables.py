@@ -138,3 +138,41 @@ def test_artist_quality_rejects_duplicates(tmp_path, tracks):
     a = gt.build_artist_table(tracks, None, None)
     with pytest.raises(QualityError):
         gt.write_all({gt.ARTIST_TABLE: pd.concat([a, a.head(1)])}, inputs=[], root=tmp_path)
+
+
+@pytest.fixture
+def discogs():
+    return pd.DataFrame(
+        {
+            "track_key": ["Skream - Midnight", "Digital Mystikz - Anti War Dub", "Mala - Gone"],
+            "status": ["matched", "matched", "no_match"],
+            "genres": [["Electronic"], ["Electronic"], []],
+            "styles": [["Dubstep"], ["Dubstep", "Dub"], []],
+        }
+    )
+
+
+def test_discogs_joins_onto_all_three_tables(tracks, sets, lookups, discogs):
+    tables = gt.build_all(tracks, sets, lookups, discogs)
+    t = tables[gt.TRACKS_TABLE]
+    assert t.loc[0, "styles_discogs"] == ["dubstep", "dub"]  # Digital Mystikz - Anti War Dub
+    assert t.loc[1, "genres_discogs"] == ["electronic"]
+    s = tables[gt.SETS_TABLE].set_index("set_id")
+    assert s.loc["s1", "track_style_counts_discogs"] == [
+        {"tag": "dubstep", "n": 3},
+        {"tag": "dub", "n": 2},
+    ]
+    assert s.loc["s2", "track_genre_counts_discogs"] == [{"tag": "electronic", "n": 1}]
+    a = tables[gt.ARTIST_TABLE].set_index("artist")
+    assert a.loc["Skream", "track_style_counts_discogs"] == [{"tag": "dubstep", "n": 2}]
+    assert a.loc["Skream", "played_style_counts_discogs"] == [
+        {"tag": "dubstep", "n": 3},
+        {"tag": "dub", "n": 2},
+    ]
+    assert a.loc["Benga", "track_genre_counts_discogs"] == [{"tag": "electronic", "n": 1}]
+
+
+def test_without_discogs_the_columns_are_empty(tracks, sets, lookups):
+    tables = gt.build_all(tracks, sets, lookups)
+    assert tables[gt.TRACKS_TABLE]["styles_discogs"].map(len).sum() == 0
+    assert tables[gt.SETS_TABLE]["track_style_counts_discogs"].map(len).sum() == 0
