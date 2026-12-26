@@ -1,6 +1,10 @@
 import asyncio
+from collections.abc import AsyncIterator
 
 from src.chat import events
+from src.chat.core import ChatTurn
+from src.chat.graph import ChatGraph
+from src.chat.sets import SetLists
 
 
 class DummyCore:
@@ -8,7 +12,9 @@ class DummyCore:
 
         self.pace = pace  # 0 in tests: no waiting
 
-    async def answer(self, turn, graph):
+    async def answer(
+        self, turn: ChatTurn, graph: ChatGraph, sets: SetLists | None = None
+    ) -> AsyncIterator[events.CoreEvent]:
         """A dummy core that mimics what the LLM would do - a placeholder for the AI engineering"""
 
         yield events.Status("Thinking...")

@@ -137,6 +137,7 @@ data "aws_iam_policy_document" "scraper_deployer" {
     actions = ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListAttachedRolePolicies"]
     resources = concat(local.scraper_role_arns, [
       "arn:aws:iam::${local.scraper_account}:role/boiler-room-publisher",
+      "arn:aws:iam::${local.scraper_account}:role/boiler-room-silver-builder",
     ])
   }
   statement {

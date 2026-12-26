@@ -36,7 +36,8 @@ Related documents:
 Only the 1001tracklists scraper feeds the pipeline today. The livetracklist scraper is an
 earlier attempt whose output is unused. **Decision (2026-11-26): livetracklist is kept** and
 ported as the second site adapter in stage 5. It adds coverage and is the first test that the
-adapter interface works for a site other than 1001tracklists.
+adapter interface works for a site other than 1001tracklists. **Reversed 2026-12-14: dropped**
+(stage 5, "livetracklist dropped"); both legacy scripts are deleted.
 
 ### Problems to fix
 **1001tracklists scraper**
@@ -167,7 +168,6 @@ PLATFORMS = [  # _source(platform, source_id, slug) -> /source/<source_id>/<slug
 | `src/scrapers/sites/onethousandone.py` | 1001tracklists adapter: `discover` (index + AJAX pages), `parse_index`, `parse` |
 | `src/scrapers/recheck.py` | The `plan` step: which sets to fetch, re-fetch or skip (pure function) |
 | `src/scrapers/track_parser.py` | Step 2: splits the raw track string into artists, title, remixers, remix type, label |
-| `src/scrapers/sites/livetracklist.py` | livetracklist adapter: `discover` from the sitemap XML, `fetch`, `parse` (stage 5) |
 | `src/scrapers/http.py` | One polite HTTP client: honest User-Agent, timeout, typed errors for 403/404/429/5xx. No sleeps; Step Functions does retries and waits |
 | `src/scrapers/bronze_store.py` | Reads and writes the bronze layout (below) on a local folder or `s3://`, through one interface |
 | `src/scrapers/quality.py` | Bronze data-quality checks (below) |
@@ -175,8 +175,8 @@ PLATFORMS = [  # _source(platform, source_id, slug) -> /source/<source_id>/<slug
 | `src/scrapers/cli.py` | Runs the same steps locally: `uv run python -m src.scrapers.cli --platform BoilerRoom [--mode incremental\|full\|reparse] [--max-fetches N] [--dry-run]` |
 | `tests/test_scrapers_*.py`, `tests/fixtures/scrapers/` | Parser tests on two or three saved pages, store tests on a temp folder, handler tests with `moto` |
 
-The legacy 1001tracklists script was deleted on 2026-12-14; the livetracklist script in
-`src/data_crawlers/` stays until stage 5 replaces it.
+The legacy scripts in `src/data_crawlers/` were deleted on 2026-12-14 (1001tracklists: replaced
+by `src/scrapers/`; livetracklist: dropped, stage 5).
 
 ### Step Functions flow
 
@@ -237,6 +237,10 @@ listing. A set "has open IDs" when any track is `full_id` or `partial_id`.
   which differs on every load (ads, view counts).
 
 ### HTTP behaviour
+- Only request `allowed_hosts` (required by `PoliteClient`, set per site): a URL on any other
+  host is `disallowed` without a request (not even its `robots.txt`), and a redirect to one is not
+  followed (checked on each hop, before it is requested). A scraped link can't send the client
+  elsewhere, and the account cookie only ever goes to its own host.
 - Check `robots.txt` once per run; never request a disallowed path. Rules are matched as RFC
   9309 says (longest match wins), by our own `Robots` in `http.py`: `urllib.robotparser` used the
   first matching rule before its 2025 patch releases, so the answer depended on the Python version.
@@ -309,6 +313,11 @@ can be seen and fixed later.
   across runs. It replaces the name-based cache key and joins `sets`, `set_links` and
   `tracklists`. (A cross-site set id, for one set listed on two sites, is a silver concern:
   stage 6.)
+- `site_set_id` comes from a scraped page and becomes part of storage keys and request URLs, so
+  it must match `[A-Za-z0-9_-]{1,64}` (`is_safe_site_set_id`, `src/scrapers/models.py`). The parsers
+  skip a set with any other id (a warning is logged) and `BronzeStore.html_prefix` refuses one.
+  `check_key` (`src/storage.py`) also rejects `:` and the other characters Windows reserves, so a
+  key can neither leave the `LocalStorage` root nor write an NTFS stream.
 - `tracklists` key: `(set_id, track_position)`.
 
 **`set_index`**: one row per set found by discovery in this run.
@@ -331,7 +340,7 @@ can be seen and fixed later.
 | `set_id`, `set_url` | string, not null | |
 | `fetched_at` | timestamp (UTC), not null | |
 | `http_status` | int, null | null for network errors |
-| `outcome` | string, not null | `ok`, `not_found`, `blocked`, `rate_limited`, `error`, `disallowed` (robots.txt), `challenge` (a bot-check page served with 200: not stored), `cache` (seeded from the legacy cache) |
+| `outcome` | string, not null | `ok`, `not_found`, `blocked`, `rate_limited`, `error`, `disallowed` (robots.txt, or a host that is not allowed), `challenge` (a bot-check page served with 200: not stored), `cache` (seeded from the legacy cache) |
 | `html_key` | string, null | the stored page, when `ok` or `cache` |
 | `payload_sha256` | string, null | of the decompressed body; spots unchanged re-fetches |
 | `bytes` | int, null | |
@@ -513,7 +522,7 @@ manifests, and the `sets` tables the plan step reads anyway); added 2026-12-14.
 | 3 | Bronze store, discovery, recheck, CLI | The bronze contract written locally under `data/raw/bronze/`; cache seeded; clean job reads it | done 2026-12-06 (first full walk not yet run); legacy script deleted 2026-12-14 |
 | 3b | Track string processor (step 2) | `track_parser.py` with golden tests; output in `data/processed/` | done 2026-12-06 |
 | 4 | AWS: Lambdas and Step Functions | Scheduled scraping into S3 bronze, via IaC | applied 2026-12-08; first batch hit the site's access limit (2026-12-09); limit handling, daily budget (100) and account cookie applied 2026-12-10 (51 pages logged in); daily schedule on 2026-12-14, BoilerRoom only |
-| 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist not ported |
+| 5 | More platforms and sites | A second station live; livetracklist ported as the second site adapter | stations added 2026-12-08 (Mixmag, HOR, ADE, TheLotRadio, KioskRadio); livetracklist dropped 2026-12-14 |
 | 6 | Match sets across sites, supplement 1001tracklists | A set on two sites counts once; ryser.id / Brizm fill gaps in the 1001tracklists record | |
 
 ### Stage 1: make the current scraper safe
@@ -726,17 +735,25 @@ get past a limit we were shown is circumventing it unless they agree): they agre
 
 ### Stage 5: more platforms and sites
 - Add the next station's config entry; check its parse warnings on a sample before the full run.
-- Port livetracklist as the second site adapter (`src/scrapers/sites/livetracklist.py`):
-  - `discover`: read the sitemap index instead of the 13 hardcoded sitemap pages, and match
-    sets by the page's source or platform metadata instead of the loose `boiler|room` URL
-    pattern.
-  - `parse`: the existing CSS-class logic as a pure function. `site_set_id` comes from the URL
-    slug. Parse the `"Mon DD, YYYY"` date into `set_date`. `genre_raw` is always null.
-  - Fixture tests as in stage 2; no `multiprocessing` (the Map state does the fan-out).
-  - Delete `src/data_crawlers/scrape_live_tracklist_data.py` once the adapter's output passes
-    the bronze checks.
 - **Check:** the quality report per platform and per site; new artists appear in the graph
-  export; sets found on both sites are counted by stage 6.
+  export; sets found on more than one site are counted by stage 6.
+
+#### livetracklist dropped (2026-12-14)
+Checked 2026-12-14 (3 requests, honest User-Agent):
+- **Robots:** our User-Agent may read `/tracklist/` and `/source/`; `/api/`, `/ajax/`,
+  `/search` and filter URLs are disallowed; no crawl delay. GPTBot, ClaudeBot, CCBot,
+  Google-Extended and other AI crawlers are blocked by name. No terms page.
+- **Discovery would be easy:** one `sitemap.xml` (24,204 tracklists with `lastmod`); 139 URLs
+  match `boiler-room` / `boilerroom` (2015 onwards).
+- **But anonymous visitors see only the first 10 tracks of a set:** the page header gives the
+  full count (e.g. `42/59`), rows 1-10 are in the HTML, the rest is a blurred placeholder and
+  a "Full Tracklist" link to `/premium` (`window.__APP__`: `isLoggedIn`/`isPremium` false).
+  Sign-up isn't open, so even an account isn't an option; going past the paywall would be
+  circumventing it.
+- At most ~1,400 truncated track rows, while 1001tracklists, ryser.id and Brizm give full
+  tracklists. Not worth an adapter: the legacy script (`src/data_crawlers/`, whose output
+  nothing read) and `PATHS.raw.live_tracklist_set_lists` are deleted.
+- **Reconsider** only if livetracklist opens sign-up or agrees to access (see stage 6).
 
 ### ryser.id (supplementary site, drafted 2026-12-06)
 ryser.id identifies tracks from a set's audio (machine identification, not a human-written
@@ -895,6 +912,10 @@ Two steps, not just de-duplication:
    row keeps its source site (ryser.id credited wherever shown).
 - A silver concern (the clean job), relying on the bronze columns from stage 3 and the
   backfill (few matches until it lands).
+- **Other sites, later:** livetracklist was dropped in stage 5 (10 tracks per set without a
+  paid plan; robots.txt blocks AI crawlers). When the silver tables are aggregated across
+  sites, consider it again only if that changes; its set date, DJ, venue and first tracks
+  would still help matching.
 - **Check:** match stats (matched / unmatched per site, method mix), rows supplemented per
   site, and a threshold on how many sets may collapse.
 
@@ -903,8 +924,8 @@ Two steps, not just de-duplication:
 ## Open decisions
 1. ~~**Infrastructure as code:**~~ Terraform (the existing `infra/` stacks); the scraper is
    `infra/pipeline/scraper.tf`.
-2. ~~**livetracklist:** port it as a second adapter, or delete it.~~ Kept (2026-11-26): ported
-   in stage 5.
+2. ~~**livetracklist:** port it as a second adapter, or delete it.~~ Kept (2026-11-26), then
+   dropped (2026-12-14): 10 tracks per set without a paid plan (stage 5).
 3. ~~**First stations after Boiler Room:**~~ Decided 2026-12-08: Mixmag (Lab), HÖR, ADE, The Lot
    Radio and Kiosk Radio, all 1001tracklists sources.
 4. **Bronze in Postgres as well?** This design keeps bronze as parquet in S3, matching the
@@ -935,3 +956,4 @@ Two steps, not just de-duplication:
 | 2026-12-10 | 1001tracklists allows an anonymous visitor ~48 set pages, then 401/206 for hours. The scraper stops at the first limit answer (401/206/429, no retries), commits what it fetched, and works within one request budget per execution shared across platforms (40, raised to 100 the same day; daily schedule). Backfill = the daily schedule (~4–5 months) unless the site allows more. Logging in with an account only with the site's written OK (cookie in SSM, never the password). |
 | 2026-12-07 | Set date join built (`src/set_dates/`, one script for Brizm and ryser.id): video id, then DJ + tracks / tracks only, then YouTube upload date (API client ready, no key yet); DJ-only matches give a `candidate_date`, never a `set_date`. First Brizm Boiler Room load: 310 sets, 94 dated. |
 | 2026-12-07 | ryser.id kept out of silver until its sets are matched to 1001tracklists dates (`Date` stays null in bronze); silver's not-null and track-key rules unchanged. Within-site duplicates (one set under two platforms, e.g. ADE and Awakenings) are removed by the bronze reader. |
+| 2026-12-14 | livetracklist dropped: anonymous visitors see only the first 10 tracks of a set (the rest needs Premium; sign-up isn't open), and its robots.txt blocks AI crawlers. The legacy script and `src/data_crawlers/` are deleted; reconsider only if access opens (stage 5). |

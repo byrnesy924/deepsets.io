@@ -45,7 +45,7 @@ export function ChatPanel({
   const active = state.turns.some(isActive);
   const now = useNow(chat.blockedUntil);
   const blocked = chat.blockedUntil !== null && chat.blockedUntil > now;
-  const canSend = !active && !blocked && !chat.resting && draft.trim() !== '';
+  const canSend = !active && !blocked && chat.closed === null && draft.trim() !== '';
 
   // Follow the answer as it streams, unless the user scrolled up to read.
   useEffect(() => {
@@ -59,7 +59,7 @@ export function ChatPanel({
 
   const submit = (text: string) => {
     const question = text.trim();
-    if (question === '' || active || blocked || chat.resting) return;
+    if (question === '' || active || blocked || chat.closed !== null) return;
     stickRef.current = true;
     send(question.slice(0, MAX_QUESTION_CHARS));
     setDraft('');
@@ -139,7 +139,7 @@ export function ChatPanel({
               items={STARTERS}
               label="Try asking"
               onPick={submit}
-              disabled={blocked || chat.resting}
+              disabled={blocked || chat.closed !== null}
             />
           </div>
         ) : (
@@ -166,9 +166,7 @@ export function ChatPanel({
           submit(draft);
         }}
       >
-        {chat.resting && (
-          <p className="mb-2 text-xs text-muted">Chat is resting for today. The map still works.</p>
-        )}
+        {chat.closed !== null && <p className="mb-2 text-xs text-muted">{chat.closed}</p>}
         <div className="flex items-end gap-2">
           <textarea
             ref={inputRef}
@@ -177,7 +175,7 @@ export function ChatPanel({
             onKeyDown={onKeyDown}
             maxLength={MAX_QUESTION_CHARS}
             rows={2}
-            disabled={chat.resting}
+            disabled={chat.closed !== null}
             aria-label="Ask the Selector a question"
             aria-describedby={`${headingId}-hint`}
             placeholder="Ask about an artist or a connection…"
@@ -300,7 +298,7 @@ function TurnView({
             <button
               type="button"
               onClick={() => chat.retry(turn.id)}
-              disabled={blocked || chat.resting || chat.state.turns.some(isActive)}
+              disabled={blocked || chat.closed !== null || chat.state.turns.some(isActive)}
               className="rounded font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50"
             >
               Retry

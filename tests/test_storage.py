@@ -82,7 +82,23 @@ def test_delete_is_idempotent(storage):
     assert storage.list("graph/") == []
 
 
-@pytest.mark.parametrize("key", ["", "/abs.json", "a//b.json", "../escape.json", "a\\b.json"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        "/abs.json",
+        "a//b.json",
+        "../escape.json",
+        "a\\b.json",
+        "C:/escape.json",  # a drive: on Windows ``root / key`` would leave the root
+        "C:escape.json",  # drive-relative
+        "a/C:/escape.json",
+        "a/b.json:stream",  # a hidden NTFS alternate data stream
+        "a/b?.json",
+        'a/b".json',
+        "a/b\x00.json",
+    ],
+)
 def test_invalid_keys_are_rejected(storage, key):
     with pytest.raises(ValueError):
         put_json(storage, key, b"{}")

@@ -11,8 +11,10 @@ Reading it back later (e.g. to review answers rated "down"): items `feedback#<me
 `deepsets-chat` table, kept a year.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import boto3
 
@@ -64,7 +66,13 @@ def parse_feedback(body: object) -> Feedback:
 
 
 class DynamoFeedback:
-    def __init__(self, table: str, *, client=None, clock=None):
+    def __init__(
+        self,
+        table: str,
+        *,
+        client: Any | None = None,  # a boto3 DynamoDB client (tests pass a fake)
+        clock: Callable[[], datetime] | None = None,  # returns "now" (tests pass a fixed time)
+    ):
         self.table = table
         self.client = client or boto3.client("dynamodb")
         self.clock = clock or (lambda: datetime.now(UTC))

@@ -31,11 +31,6 @@ class RawDataPaths:
         """Output of the 1001tracklists crawler; input to cleaning."""
         return self.dir / "1001_tracklist_set_lists.csv"
 
-    @property
-    def live_tracklist_set_lists(self) -> Path:
-        """Output of the livetracklist crawler."""
-        return self.dir / "live_tracklist_set_lists.csv"
-
 
 @dataclass(frozen=True)
 class ProcessedDataPaths:

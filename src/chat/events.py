@@ -70,13 +70,31 @@ class Finish:
     usage: Usage | None = None
 
 
-CoreEvent = Status | Delta | Tool | Focus | Suggestions | Finish
+@dataclass(frozen=True)
+class Triaged:
+    """How the triage agent classified the question. Internal: the harness hands it to the app
+    (off-topic strikes) and never sends it to the client."""
+
+    query_type: str
+
+
+CoreEvent = Status | Delta | Tool | Focus | Suggestions | Triaged | Finish
+
+
+# The model can't be used until the owner acts: credit used up, or the key rejected. The contract
+# has no "chat is down" code, so this reuses `over_budget` ("chat is resting"): the front end
+# already shows it without a Retry button. TODO: a dedicated `unavailable` code (contract change).
+UNAVAILABLE = "over_budget"
 
 
 class CoreError(Exception):
     """A core failure with a contract error code; any other exception becomes `internal`."""
 
-    def __init__(self, message: str, code: Literal["upstream", "internal"] = "upstream"):
+    def __init__(
+        self,
+        message: str,
+        code: Literal["upstream", "internal", "over_budget"] = "upstream",
+    ):
         super().__init__(message)
         self.code = code
 

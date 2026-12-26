@@ -30,7 +30,7 @@ from pathlib import Path
 
 from src.scrapers import recheck
 from src.scrapers.bronze_store import QUALITY, BronzeStore, RunRef, compact_ts
-from src.scrapers.http import BlockedError, PoliteClient
+from src.scrapers.http import BlockedError, PoliteClient, hosts_of
 from src.scrapers.models import BRONZE_SCHEMA_VERSION, FetchLogRow, ParsedSet, Platform
 from src.scrapers.quality import run_checks
 from src.scrapers.sites import brizm as site
@@ -239,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     platforms = [site.get_platform(p) for p in args.platform] or site.PLATFORMS
     force = frozenset(f if ":" in f else f"{site.SITE}:{f}" for f in args.force)
     store = BronzeStore(LocalStorage(args.root))
-    client = PoliteClient()  # 8-12 s between requests; robots.txt sets no crawl delay
+    # 8-12 s between requests; robots.txt sets no crawl delay
+    client = PoliteClient(allowed_hosts=hosts_of(site.BASE_URL))
     failed = []
     for platform in platforms:
         try:

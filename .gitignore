@@ -161,8 +161,6 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Raw data of HTMLs from 1001 tracklist
-1001_tracklist_htmls
 
 # Egg files
 src/boiler_room_analytics.egg-info
@@ -195,5 +193,9 @@ infra/**/*.tfplan
 # ryser.id's terms forbid republishing its tracklists as our own database; 1001tracklists
 # pages are third-party content too. On AWS, bronze lives in the private bucket.
 data/raw/bronze/
+data/processed
+
+# Raw data of HTMLs from 1001 tracklist
+1001_tracklist_htmls
 # Saved plans under any name (they hold config and state values: ARNs, URLs, env vars)
 infra/**/*.plan

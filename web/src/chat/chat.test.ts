@@ -10,7 +10,7 @@ import { SCENARIOS } from './mockStreams';
 import { createMockTransport } from './mockTransport';
 import { MAX_CHARS, MAX_MESSAGES, buildMessages } from './request';
 import { type SseMessage, createSseParser } from './sse';
-import { INITIAL_CHAT, chatReducer, errorText, historyOf } from './state';
+import { INITIAL_CHAT, canRetry, chatReducer, errorText, historyOf } from './state';
 import { ChatFailure, type ChatRequest, type ChatTransport, streamChat } from './transport';
 
 const parseAll = (chunks: string[]) => {
@@ -114,6 +114,11 @@ describe('streamChat', () => {
     });
   });
 
+  it('passes a lockout on as locked_out', async () => {
+    const { failure } = await collect(mock, 'something off topic');
+    expect(failure?.error).toMatchObject({ code: 'locked_out', retryAfterSeconds: 86400 });
+  });
+
   it('maps a non-JSON error body by status', async () => {
     const { failure } = await collect(fromBody('<html>', { status: 503 }), 'q');
     expect(failure?.error.code).toBe('over_budget');
@@ -195,6 +200,12 @@ describe('chat reducer', () => {
   it('error text counts down a rate limit', () => {
     const error = { code: 'rate_limited' as const, message: '', retryAfterSeconds: 9 };
     expect(errorText(error, 1_000, 6_000)).toBe('Too many questions; try again in 5 s.');
+  });
+
+  it('a lockout has its own text and no retry', () => {
+    const error = { code: 'locked_out' as const, message: '' };
+    expect(errorText(error)).toContain('off-topic');
+    expect(canRetry(error)).toBe(false);
   });
 });
 

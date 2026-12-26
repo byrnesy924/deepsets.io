@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Specific valid question",
+    "question": "Who is DJ Heartstring? Who are they connected to? What genre do they play?"
+  },
+  {
+    "name": "Invalid artist",
+    "question": "Who is Bon? Who are they connected to? What genre do they play?"
+  },
+  {
+    "name": "Genre question",
+    "question": "Who are the biggest artists in Hard Techno?"
+  },
+  {
+    "name": "Similar artists",
+    "question": "What are some similar artists to Kyle Starkey?"
+  },
+  {
+    "name": "Artists like",
+    "question": "I really like old school techno artists like Richie Hawtin. What other artists should I explore?"
+  }
+]

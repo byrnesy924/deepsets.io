@@ -17,6 +17,7 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 | Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
 | Put a new version of the chat back end live | F. Deploy the chat Lambda | Yes |
 | Find out why the chat is broken | G. Diagnose a broken chat | No (test requests; each chat turn counts toward your own rate limit) |
+| Run and debug the chat back end on this machine | H. Develop the chat locally | No (local files only) |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
@@ -103,7 +104,11 @@ uv run python -m src.check_bronze_clean                      # parse, clean, sil
 uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
 uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
 uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # the same from S3 bronze
+uv run python -m src.refresh_web_graph --raw-source bronze --s3 <bucket> --write-silver  # same silver (no Graphistry), then export + local publish
 ```
+**On GitHub:** Actions → **build-silver** → Run workflow (on `main`). It runs the check, writes the
+silver run, and uploads it to the private bucket (data first, manifest last); then run
+**publish-graph**. Role: `boiler-room-silver-builder` (`infra/pipeline/github_silver_builder.tf`).
 Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
 ### A. Preview locally (nothing goes live)
@@ -301,10 +306,7 @@ Lambda may do (e.g. LLM access) is a local apply of `infra/account` first.
 
 **Laptop way** (the fallback, and for `infra/account` changes), from the repo root:
 
-**Preview first:** `uv run pytest tests/test_chat_*.py`, then the local server
-(`$env:CHAT_ORIGIN_SECRET = "dev"; uv run python -m uvicorn src.chat.app:create_default_app
---factory --port 8000`) and either `curl` with `tests/fixtures/chat_request.json` or the site
-locally (`cd web; npm run dev -- --mode published`, which forwards `/api` to it).
+**Preview first:** `uv run pytest tests/test_chat_*.py`, then run it locally (section H).
 
 ```powershell
 uv run python -m src.build_chat_lambda                 # build/chat-lambda.zip (same code -> same hash)
@@ -327,6 +329,40 @@ curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_req
   the zip is reproducible, so it is byte for byte the old package.
 - The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
   the Function URL changes or the secret is rotated (section E).
+- **The chat's sets and tracklists** are a gold file in the private bucket, not part of the zip.
+  After publishing a graph from a **new silver run** (section B), upload the matching file, or
+  the chat answers about the old sets:
+  `uv run python -m src.export_chat_sets --bucket $env:BRA_PRIVATE_BUCKET` (prints the silver
+  run and set count; unchanged silver uploads nothing). The Lambda picks it up within 15 minutes;
+  check with `aws logs tail /aws/lambda/deepsets-chat --since 20m --filter-pattern '"set lists"'`.
+
+### H. Develop the chat locally
+The same app the Lambda runs (`src.chat.app:create_default_app`, with the Lambda's environment
+variables), reading local mirrors of the live stores instead of R2 and S3
+(`src/chat_local.py`). Nothing leaves the machine.
+
+```powershell
+# once per new silver run: the local data (mirrors of the graph bucket and the private bucket)
+uv run python -m src.publish_graph publish     # graph -> data/processed/publish/public/
+uv run python -m src.export_chat_sets          # sets  -> data/processed/publish/private/
+
+uv run python -m src.chat_local serve          # API on http://localhost:8000, reloads on save
+uv run python -m src.chat_local ask            # second terminal: a conversation (empty line quits)
+uv run python -m src.chat_local ask "Who is Ben UFO linked to?" --node "Ben UFO"   # one question
+```
+- **Breakpoints:** VS Code → Run and Debug → **Chat API (local, debug)** (one process, no
+  reload: restart after an edit), then ask from a terminal or **Chat: ask (conversation)**.
+- **With the site:** `cd web; npm run dev -- --mode published`; Vite forwards `/api` to `:8000`
+  with the local secret `dev`, so the chat panel talks to your local back end.
+- **Options:** `serve --core my.module:MyCore` (or `CHAT_CORE`) swaps the dummy core;
+  `serve --graph live` uses the live site's graph instead of the local publish; `ask --island 3`
+  sends an island as the context; `ask -v` also prints `meta` events.
+- The server log shows what it loaded: `loaded graph <graphVersion>` and
+  `loaded set lists <version> from silver run=<runId> (<n> sets)`.
+- **Not like Lambda:** no DynamoDB (rate limits, the spend cap and feedback storage are off;
+  set `CHAT_TABLE` to use the real table), no Lambda Web Adapter (it only passes HTTP through),
+  and your Python: `uv run --python 3.13 python -m src.chat_local serve` matches the runtime.
+  Memory and the 120 s timeout are only tested once deployed (section F).
 
 ### G. Diagnose a broken chat (find which link fails)
 The chain: **browser → Worker (`map.deepsets.io/api/*`) → Lambda Function URL → FastAPI app →
@@ -581,7 +617,7 @@ per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lamb
   `site=brizm`); private, not yet used by silver.
 - **Legacy (still the silver input until the backfill):**
   `data/raw/1001_tracklist_set_lists.csv`, `1001_tracklist_htmls/` (the script that wrote them
-  was deleted 2026-12-14; `src/data_crawlers/` keeps only the livetracklist scraper).
+  was deleted 2026-12-14, with the rest of `src/data_crawlers/`).
 
 **Rules:** immutable (pages are never overwritten), never enriched (no genres, no communities).
 
@@ -728,8 +764,12 @@ computed in the browser.
 - A Python Lambda loads `graph/v1/latest.json` and the graph it names (by S3 key) through
   `src/graph_contract.py` (the same reader the publish gate uses), keeps it in memory between
   requests, and reloads when the pointer changes. So the chat sees exactly the rendered graph.
-- Extra chat data (genres, dates, track names) is produced by the export under the same
-  `graphVersion`, never read from silver directly, so its ids match the map's.
+- Extra chat data (every set and its tracklist: dates, genres, track names) is a gold file built
+  from the **same silver run** as the graph (`src/export_chat_sets.py`, row for row as the edge
+  plays), so its names are the map's node ids. Private bucket:
+  `gold/chat/sets.v1/latest.json` → `<version>.json.gz` (records `silverRunId`); the Lambda
+  reads it like the graph pointer (`src/chat/sets.py`) and answers from the graph alone if it's
+  missing. Uploaded by hand for now (section F); wiring it into the graph publish is a TODO.
 - Requests carry `context.graphVersion` (what the user sees); every answer names the version it
   used in `meta.graphVersion`, so the front end can flag a mismatch.
 
