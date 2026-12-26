@@ -110,7 +110,10 @@ dependencies = [
 
 [package.dev-dependencies]
 chat = [
+    { name = "anthropic" },
     { name = "fastapi" },
+    { name = "python-dotenv" },
+    { name = "rapidfuzz" },
     { name = "uvicorn" },
 ]
 dev = [
@@ -147,7 +150,10 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 chat = [
+    { name = "anthropic", specifier = ">=2.21.0" },
     { name = "fastapi", specifier = ">=0.165.2" },
+    { name = "python-dotenv", specifier = ">=1.2.4" },
+    { name = "rapidfuzz", specifier = ">=3.14.6" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
 dev = [

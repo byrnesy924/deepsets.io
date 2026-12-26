@@ -80,3 +80,9 @@ variable "origin_secret_parameter" {
   default     = "/deepsets/chat/origin-secret"
   description = "SSM SecureString shared with the Worker (step 4.5). Only its name is used here."
 }
+
+variable "anthropic_key_parameter" {
+  type        = string
+  default     = "/deepsets/chat/anthropic-api-key"
+  description = "SSM SecureString holding the Anthropic API key, created by hand (the value is never in Terraform). Only its name is used here. Keep in step with infra/account/github_chat_deployer.tf."
+}

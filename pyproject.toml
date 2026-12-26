@@ -23,9 +23,14 @@ dependencies = [
 
 [dependency-groups]
 # The chat Lambda (src/chat/) ships only this group plus the standard library; nothing from the
-# pipeline (pandas, igraph, ...). Installed locally by default (tool.uv below).
+# pipeline (pandas, igraph, ...). Installed locally by default (tool.uv below). Every third-party
+# module src/chat/ imports must be here (or boto3, which the Lambda runtime provides): locally the
+# main dependencies hide a missing one, but in the zip it crashes the app at start-up.
 chat = [
+    "anthropic>=2.21.0",  # no [bedrock] extra: it would pull boto3 into the zip
     "fastapi>=0.165.2",
+    "python-dotenv>=1.2.4",
+    "rapidfuzz>=3.14.6",
     "uvicorn>=0.55.0",
 ]
 # The scraper Lambdas (src/scrapers/, stage 4) ship only this group (all are also main

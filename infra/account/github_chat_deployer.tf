@@ -25,6 +25,8 @@ locals {
   chat_table_arn    = "arn:aws:dynamodb:${local.region}:${local.account_id}:table/${local.chat}"
   chat_log_group    = "arn:aws:logs:${local.region}:${local.account_id}:log-group:/aws/lambda/${local.chat}"
   chat_secret_arn   = "arn:aws:ssm:${local.region}:${local.account_id}:parameter/deepsets/chat/origin-secret"
+  # The Anthropic API key (created by hand). Keep in step with infra/chat's anthropic_key_parameter.
+  chat_anthropic_key_arn = "arn:aws:ssm:${local.region}:${local.account_id}:parameter/deepsets/chat/anthropic-api-key"
   # The chat's gold file in the private bucket (infra/pipeline/main.tf; src/export_chat_sets.py).
   chat_sets_arn    = "arn:aws:s3:::boiler-room-data-${local.account_id}/gold/chat/*"
   state_bucket_arn = "arn:aws:s3:::boiler-room-tfstate-${local.account_id}"
@@ -42,6 +44,11 @@ data "aws_iam_policy_document" "chat_boundary" {
     sid       = "OriginSecret"
     actions   = ["ssm:GetParameter"]
     resources = [local.chat_secret_arn]
+  }
+  statement {
+    sid       = "AnthropicKey"
+    actions   = ["ssm:GetParameter"]
+    resources = [local.chat_anthropic_key_arn]
   }
   statement {
     sid       = "ChatTable"
