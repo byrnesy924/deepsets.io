@@ -15,6 +15,7 @@ locals {
   # version 30 checked 2026-12-06. A newer version is a deliberate change: bump, plan, test.
   web_adapter_layer = "arn:aws:lambda:${local.region}:753240598075:layer:LambdaAdapterLayerArm64:30"
   secret_arn        = "arn:aws:ssm:${local.region}:${data.aws_caller_identity.current.account_id}:parameter${var.origin_secret_parameter}"
+  anthropic_key_arn = "arn:aws:ssm:${local.region}:${data.aws_caller_identity.current.account_id}:parameter${var.anthropic_key_parameter}"
   # The private bucket (infra/pipeline/main.tf). The chat reads only the gold file that
   # src/export_chat_sets.py writes under gold/chat/ (capped by the boundary's ChatSetsRead).
   private_bucket = "boiler-room-data-${data.aws_caller_identity.current.account_id}"
@@ -57,6 +58,11 @@ data "aws_iam_policy_document" "chat" {
     sid       = "ReadOriginSecret" # SecureString with the AWS-managed key: no kms grant needed
     actions   = ["ssm:GetParameter"]
     resources = [local.secret_arn]
+  }
+  statement {
+    sid       = "ReadAnthropicKey" # same: AWS-managed key, no kms grant; must stay inside the boundary
+    actions   = ["ssm:GetParameter"]
+    resources = [local.anthropic_key_arn]
   }
   statement {
     sid       = "LimitsAndFeedback" # atomic counters (UpdateItem), spend check, feedback (Put)
@@ -115,6 +121,7 @@ resource "aws_lambda_function" "chat" {
       CHAT_CORE                    = var.chat_core
       CHAT_TABLE                   = aws_dynamodb_table.chat.name
       CHAT_ORIGIN_SECRET_PARAM     = var.origin_secret_parameter
+      ANTHROPIC_API_KEY_PARAM      = var.anthropic_key_parameter
       CHAT_GRAPH_BASE_URL          = "https://map.deepsets.io/graph/v1/"
       CHAT_SETS_BUCKET             = local.private_bucket
       CHAT_RATE_PER_MINUTE         = tostring(var.rate_per_minute)
