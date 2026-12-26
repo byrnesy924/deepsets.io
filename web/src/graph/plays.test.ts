@@ -65,7 +65,7 @@ describe('plays sources', () => {
   });
 
   it('API: explains a 404 and rejects a bad shape', async () => {
-    const source = createApiPlaysSource('/api/v1');
+    const source = createApiPlaysSource('/api/v1', 'v');
     vi.stubGlobal('fetch', async () => new Response('', { status: 404 }));
     await expect(source.load(edge, null, signal)).rejects.toThrow('newer map');
     vi.stubGlobal('fetch', async () => new Response('{"plays": 1}'));

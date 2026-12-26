@@ -8,9 +8,11 @@ from moto import mock_aws
 from src import publish_graph as pg
 from src.graph_contract import ContractError, content_hash
 from src.storage import LocalStorage, NoCdn, S3Storage
+from src.web_plays import plays_hash
 
 SAMPLE = Path(__file__).parents[1] / "docs" / "contract" / "graph.v1.sample.json"
 STATE = b'{"islands": []}'
+PLAYS = {"0a": b"{}", "ff": b"{}"}
 
 
 def make_graph(variant: int = 0, stamp: str = "20260101T000000Z") -> tuple[bytes, dict]:
@@ -18,6 +20,7 @@ def make_graph(variant: int = 0, stamp: str = "20260101T000000Z") -> tuple[bytes
     ``stamp`` changes only the time part of the id. Returns (file bytes, manifest)."""
     payload = json.loads(SAMPLE.read_text(encoding="utf-8"))
     payload["edges"][0]["weight"] += variant
+    payload["playsHash"] = plays_hash(PLAYS)
     payload["graphVersion"] = f"{stamp}-{content_hash(payload)[:8]}"
     manifest = {"graphVersion": payload["graphVersion"], "silverRunId": "20261129T205917Z"}
     return json.dumps(payload, separators=(",", ":")).encode("utf-8"), manifest
@@ -35,7 +38,7 @@ def env(tmp_path):
 
 def do_publish(env, variant=0, stamp="20260101T000000Z", **kwargs):
     graph, manifest = make_graph(variant, stamp)
-    return pg.publish(graph, STATE, manifest, **env, **kwargs), graph, manifest
+    return pg.publish(graph, STATE, manifest, plays=PLAYS, **env, **kwargs), graph, manifest
 
 
 def test_first_publish_uploads_everything_and_moves_the_pointer(env):
@@ -85,7 +88,7 @@ def test_invalid_graph_uploads_nothing(env):
     graph, manifest = make_graph()
     tampered = graph.replace(b'"weight":', b'"weight":1', 1)  # content no longer matches its id
     with pytest.raises(ContractError):
-        pg.publish(tampered, STATE, manifest, **env)
+        pg.publish(tampered, STATE, manifest, plays=PLAYS, **env)
     assert env["public"].list() == [] and env["private"].list() == []
 
 
@@ -93,7 +96,7 @@ def test_mismatched_manifest_uploads_nothing(env):
     graph, _ = make_graph(variant=0)
     _, other_manifest = make_graph(variant=1)
     with pytest.raises(pg.PublishError, match="different exports"):
-        pg.publish(graph, STATE, other_manifest, **env)
+        pg.publish(graph, STATE, other_manifest, plays=PLAYS, **env)
     assert env["public"].list() == []
 
 

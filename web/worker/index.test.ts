@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { type EdgeCache, type GraphBucket, type GraphObject, serveGraph } from './index';
+import {
+  BOM,
+  clean,
+  type EdgeCache,
+  type GraphBucket,
+  type GraphObject,
+  serveGraph,
+} from './index';
+
+describe('clean (Worker secrets)', () => {
+  it('drops a byte-order mark and surrounding whitespace', () => {
+    expect(clean(`${BOM}abc123\r\n`)).toBe('abc123');
+    expect(clean(' https://x.on.aws/ ')).toBe('https://x.on.aws/');
+    expect(clean(undefined)).toBe('');
+  });
+});
 
 const ORIGIN = 'https://map.deepsets.io';
 const VERSION_KEY = 'graph/v1/20261130T185627Z-d423a3b3.json';

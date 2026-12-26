@@ -6,6 +6,7 @@ stage 5. The order is what makes it safe:
 1. check the graph's invariants (``src/graph_contract.py``)     nothing uploaded on failure
 2. skip if ``latest.json`` already names identical data          idempotent
 3. upload ``graph/v1/<graphVersion>.json`` and read it back       never point at a bad file
+   and the edge plays, ``plays/v1/<graphVersion>/<shard>.json``
 4. upload the layout state and manifest (private bucket)        the next export can warm-start
 5. move the pointer ``graph/v1/latest.json`` and invalidate it   the moment it goes live
 6. delete graph files beyond the newest ``KEEP_VERSIONS``         never the current or previous
@@ -32,6 +33,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,11 +41,13 @@ from pathlib import Path
 from src.graph_contract import GRAPH_VERSION_RE, ContractError, load_graph, sha8
 from src.storage import LocalStorage, NoCdn, S3Storage, r2_client
 from src.utils.data_loading import PATHS
+from src.web_plays import plays_hash
 
 GRAPH_PREFIX = "graph/v1/"
 POINTER_KEY = f"{GRAPH_PREFIX}latest.json"
 POINTER_URL_PATH = f"/{POINTER_KEY}"  # what a CDN would be asked to invalidate
 STATE_PREFIX = "web-state/"
+PLAYS_PREFIX = "plays/v1/"  # public bucket, but only the Worker's plays API reads it
 JSON = "application/json"
 CACHE_IMMUTABLE = "public, max-age=31536000, immutable"  # a version's file never changes
 CACHE_POINTER = "public, max-age=60"  # a new version is visible within a minute
@@ -57,6 +61,10 @@ class PublishError(RuntimeError):
 
 def graph_key(graph_version: str) -> str:
     return f"{GRAPH_PREFIX}{graph_version}.json"
+
+
+def plays_key(graph_version: str, shard: str) -> str:
+    return f"{PLAYS_PREFIX}{graph_version}/{shard}.json"
 
 
 def state_key(graph_version: str, name: str) -> str:
@@ -121,6 +129,8 @@ def apply_retention(public, keep: int, protect: set[str]) -> list[str]:
     doomed = [v for v in versions[: max(len(versions) - keep, 0)] if v not in protect]
     for version in doomed:
         public.delete(graph_key(version))
+        for key in public.list(f"{PLAYS_PREFIX}{version}/"):
+            public.delete(key)
     return doomed
 
 
@@ -132,10 +142,11 @@ def publish(
     public,
     private,
     cdn,
+    plays: Mapping[str, bytes],
     keep: int = KEEP_VERSIONS,
 ) -> Result:
     """Make ``graph`` live, following the six steps in the module docstring."""
-    # 1. Check. Nothing is uploaded unless all three files are sound and belong together.
+    # 1. Check. Nothing is uploaded unless all the files are sound and belong together.
     payload = load_graph(graph)  # raises ContractError
     version = payload["graphVersion"]
     if manifest.get("graphVersion") != version:
@@ -143,6 +154,8 @@ def publish(
             f"manifest is for {manifest.get('graphVersion')}, graph is {version}: "
             "the files come from different exports"
         )
+    if payload.get("playsHash") != plays_hash(plays):
+        raise PublishError("the plays files don't match the graph's playsHash: export again")
     try:
         json.loads(layout_state)
     except json.JSONDecodeError as err:
@@ -160,6 +173,11 @@ def publish(
     stored = public.get(key)
     if stored is None or sha256(stored) != digest:
         raise PublishError(f"read-back of {key} doesn't match what was uploaded")
+
+    for shard, data in plays.items():
+        public.put(
+            plays_key(version, shard), data, content_type=JSON, cache_control=CACHE_IMMUTABLE
+        )
 
     # 4. The state the next export warm-starts from, and the lineage, in the private bucket.
     private.put(state_key(version, "layout_state.json"), layout_state, content_type=JSON)
@@ -276,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
                 public=public,
                 private=private,
                 cdn=cdn,
+                plays={p.stem: p.read_bytes() for p in PATHS.processed.web_plays.glob("*.json")},
             )
             print(f"{result.status}: {result.graph_version} (previous: {result.previous})")
             for version in result.deleted:

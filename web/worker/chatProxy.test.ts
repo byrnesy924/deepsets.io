@@ -111,6 +111,24 @@ describe('proxyChat', () => {
     expect(await response.json()).toMatchObject({ error: { code: 'upstream' } });
   });
 
+  it('GET /api/v1/healthz asks the Lambda its /healthz (for the smoke check)', async () => {
+    const upstream = fakeUpstream(() => Response.json({ ok: true }));
+    const response = await proxyChat(new Request(`${SITE}/api/v1/healthz`), CONFIG, upstream.fetch);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(upstream.seen[0]?.url).toBe('https://abc.lambda-url.eu-west-2.on.aws/healthz');
+    expect(upstream.seen[0]?.method).toBe('GET');
+  });
+
+  it('a health check that cannot reach the Lambda is a 502', async () => {
+    const failing = async () => {
+      throw new TypeError('network');
+    };
+    const response = await proxyChat(new Request(`${SITE}/api/v1/healthz`), CONFIG, failing);
+    expect(response.status).toBe(502);
+  });
+
   it('missing Worker secrets are a 502, not a request without the secret', async () => {
     const upstream = fakeUpstream();
     const response = await proxyChat(post(), { origin: '', secret: '' }, upstream.fetch);

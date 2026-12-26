@@ -9,14 +9,102 @@ From the repo root, in PowerShell, unless a step says `cd web`. Three separate t
 
 | I want to… | Section | Touches production? |
 |---|---|---|
+| Scrape new or updated tracklists into bronze (locally or on AWS) | S. Scrape | No (bronze only; silver is a separate, guarded step) |
 | Look at new data, new communities or a new layout before anyone else sees it | A. Preview locally | No (reads the live layout state only) |
 | Put a new graph live at map.deepsets.io | B. Publish the graph | Yes |
 | Put a new version of the website live | C. Deploy the site | Yes |
 | Undo a graph or a site change (or redo it) | D. Roll back | Yes |
 | Refresh communities, rotate tokens, change chat limits | E. Regular upkeep | Yes |
+| Put a new version of the chat back end live | F. Deploy the chat Lambda | Yes |
+| Find out why the chat is broken | G. Diagnose a broken chat | No (test requests; each chat turn counts toward your own rate limit) |
 
 The graph and the site are independent: publishing a graph never redeploys the site, and a site
 deploy never changes the graph.
+
+### S. Scrape tracklists into bronze
+Bronze is the raw landing zone (Stage 1 below). Scraping never touches silver or the live map.
+
+**Locally** (writes `data/raw/bronze/`; at most 100 requests a run by default, ~20 min at the polite delay):
+```powershell
+uv run python -m src.scrapers.cli run --platform all --dry-run          # what would be fetched; 1 request per station
+uv run python -m src.scrapers.cli run --platform BoilerRoom             # one station, budget 100 requests
+uv run python -m src.scrapers.cli run --platform Mixmag HOR --budget 20 # budget shared by the two
+uv run python -m src.scrapers.cli reparse --platform BoilerRoom         # after a parser change: no requests
+```
+Each run prints `Run <runId>: committed` (or `NOT committed`, with the failing check in
+`bronze/runs/…/run=<runId>/quality.json`). Stations: `BoilerRoom`, `Mixmag` (Mixmag Lab), `HOR`,
+`ADE`, `TheLotRadio`, `KioskRadio` (`src/scrapers/platforms.py`). Supplementary sites run
+separately: `uv run python -m src.scrapers.ryser_run`, `uv run python -m src.scrapers.brizm_run`.
+
+**On AWS** (stage 4; writes `s3://<private-bucket>/bronze/`). Build, then plan and apply:
+```powershell
+uv run python -m src.build_scraper_lambda                                # build/scraper-lambda.zip
+terraform -chdir=infra/pipeline plan "-out=pipeline.tfplan"
+terraform -chdir=infra/pipeline apply pipeline.tfplan
+$sm = terraform -chdir=infra/pipeline output -raw scraper_state_machine_arn
+aws stepfunctions start-execution --state-machine-arn $sm --input '{\"platforms\": [\"BoilerRoom\"], \"budget\": 6}'
+```
+`budget` = requests to 1001tracklists for the whole execution, listings included, shared across
+`platforms` (default 100; anonymously the site answers ~48 set pages per visitor, then refuses
+for hours, so a run stops there and alerts: expected until an account is allowed).
+The run stops at the first access-limit answer (401/206/429), commits what it fetched, skips the
+remaining platforms and fails the execution as the alert (`SiteLimitReached`).
+Why did a run fail or take long? The per-page fetch timeline (outcome x HTTP status, blocks
+of failures, pages per hour; from the run's `_work/fetch/` files, so it works on uncommitted runs
+too; no requests to the site):
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+uv run python -m src.scrapers.fetch_timeline --s3 $bucket --run-id <runId> --platform BoilerRoom
+```
+Watch it in the Step Functions console (each step's input and output) or
+`aws logs tail /aws/lambda/deepsets-scraper-fetch --follow`. The daily schedule
+(`deepsets-scraper-daily`, 03:00 London, budget 100) is **on** since 2026-12-14
+(`scraper_schedule_enabled`, default `true`; set `false` to pause). A failed execution emails `deepsets-alerts`.
+
+**The account cookie** (1001tracklists agreed, 2026-12-10). Copy the whole `Cookie` request
+header of a tracklist page while logged in (Edge F12 → Network → the page's *document* request →
+Request Headers). Treat it like a password: never in the repo, a chat or a logged command.
+- Locally: `TRACKLISTS_COOKIE=<value>` in this checkout's `.env` (gitignored). `run` says
+  `Logged in (account cookie)`; `--anonymous` leaves it out.
+- On AWS: an SSM SecureString, created and renewed by hand (Terraform only knows its name, so
+  the value never reaches the state file). From the `.env`, without printing it:
+```powershell
+$line = Select-String -Path .env -Pattern '^TRACKLISTS_COOKIE=' | Select-Object -First 1
+$cookie = $line.Line.Split('=', 2)[1].Trim().Trim('"')
+aws ssm put-parameter --name /deepsets/scraper/1001tracklists-cookie --type SecureString --overwrite --value $cookie
+Remove-Variable cookie, line
+```
+  Lambdas read it on a cold start; a missing parameter means anonymous. A `SiteLimitReached`
+  alert that says "the account cookie was sent, so it has probably expired" means: log in
+  again, copy the new header, update `.env` and the parameter.
+
+**Recover an uncommitted run's good pages** (no requests; e.g. a run that failed on
+`fetch_success_rate`): commits the run's `ok` pages as a new run.
+```powershell
+uv run python -m src.scrapers.cli recover --platform BoilerRoom --run-id <runId> --s3 $bucket
+```
+
+**Backfill** (plan in the scraper design, stage 4 "Backfill"): the daily schedule *is* the
+backfill, up to 100 requests a day (~50 pages before the site's limit, logged in or not).
+`scraper_platforms` is `["BoilerRoom"]` until its backfill is done; then add the others (the
+list is in the variable's comment) and plan/apply.
+```powershell
+$bucket = terraform -chdir=infra/pipeline output -raw private_bucket
+# once: local 1001tracklists bronze -> S3 (immutable keys; no --delete)
+aws s3 sync data/raw/bronze/html/site=1001tracklists "s3://$bucket/bronze/html/site=1001tracklists"
+aws s3 sync data/raw/bronze/runs/site=1001tracklists "s3://$bucket/bronze/runs/site=1001tracklists"
+uv run python -m src.check_bronze_clean --s3 $bucket --platform BoilerRoom   # now and then
+```
+Don't run the local scraper on a day the schedule runs: the site's allowance is per visitor.
+
+**Bronze → silver** is deliberate, never automatic:
+```powershell
+uv run python -m src.check_bronze_clean                      # parse, clean, silver checks, graph build: writes nothing
+uv run python -m src.check_bronze_clean --s3 <bucket>        # the same on the S3 bronze the AWS scraper wrote
+uv run python -m src.main --raw-source bronze --write-silver # only after the check passes
+uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # the same from S3 bronze
+```
+Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
 ### A. Preview locally (nothing goes live)
 Everything below writes only to your laptop: `data/processed/` and the local fake bucket
@@ -82,6 +170,15 @@ checks (typecheck, lint, tests, build, bundle budget, Playwright + axe), then de
 **Laptop way:** `cd web; npm run deploy` (builds with `--mode published`, then `wrangler deploy`;
 needs `npx wrangler login`). Undo a deploy: see D.
 
+**Check the new version is live:**
+```powershell
+cd web; npx wrangler deployments list | Select-Object -First 12; cd ..   # newest entry: a minute ago (CI's token, or your login)
+curl.exe -sI https://map.deepsets.io/ | Select-String "HTTP/|content-security-policy"
+curl.exe -s https://map.deepsets.io/api/v1/healthz                       # {"ok":true}: the Worker reaches the chat Lambda
+```
+Then hard-reload the site (Ctrl+F5) so the browser fetches the new `index.html`, and look for the
+change you shipped. Chat broken afterwards: section G.
+
 ### D. Roll back (and forward)
 Rehearsed 2026-12-04 (backend build plan, step 3.9): the site followed in about a minute.
 
@@ -114,6 +211,21 @@ A site rollback is undone by the next deploy (any merge into `main`): fix the co
 commit, before merging again. Graph and site roll back independently.
 
 ### E. Regular upkeep
+**Monthly: the 10-minute review** (backend build plan 5.8; first working day of the month).
+Compare with the estimates in `docs/backend_build_plan.md` (each phase's cost line).
+1. **AWS money:** Billing → Cost Explorer → the saved report "deepsets by stack" (group by tag
+   `stack`), last month. Expect cents; anything over $1 has a reason you should be able to name.
+2. **Cloudflare money:** Manage Account → Billing → Billable Usage. Expect $0.
+3. **Cloudflare free limits:** Workers & Pages → `boiler-room-map` → Metrics (busiest day vs.
+   100,000 requests; errors near 0); R2 → Overview (storage, reads, writes vs. the free tier).
+4. **The chat:** CloudWatch → Logs Insights → `deepsets-chat/turns-and-cost-per-day` (14 days
+   kept) and the `deepsets-chat-*` alarm history (anything that fired and why).
+5. **What people thought:** the month's 👎 ratings:
+   `aws dynamodb scan --table-name deepsets-chat --filter-expression "begins_with(pk, :f) and rating = :d" --expression-attribute-values '{\":f\":{\"S\":\"feedback#\"},\":d\":{\"S\":\"down\"}}' --query "Items[].[created_at.S,question.S]" --output table`
+6. **Still on?** The `smoke` workflow ran this month (Actions → smoke; GitHub pauses schedules
+   after 60 days without commits) and no token expires within the next month (credential table
+   below).
+
 **Every few months: fresh communities** (TODO 1). Communities otherwise only grow from the
 previous ones. Preview first (A, step 3 with `--fresh-communities`), then publish (B, tick
 `fresh_communities`).
@@ -142,6 +254,19 @@ Rotate with **new, swap, check, delete**, so nothing is ever without a working c
 
 A token found in a log, a commit or a chat: delete it first, then create the new one.
 
+**Piping a secret into a CLI on Windows PowerShell 5.1:** run
+`$OutputEncoding = New-Object System.Text.UTF8Encoding $false` first. Otherwise PowerShell may
+prefix the piped text with an invisible UTF-8 byte-order mark (bytes `EF BB BF`), and the stored
+secret silently differs from the real one (2026-12-06: it broke `CHAT_ORIGIN_SECRET` and
+`CHAT_ORIGIN`; the symptom was an immediate 502 `upstream` from the Worker).
+
+**Rotating the chat origin secret** (shared by the Worker and the Lambda): new value into SSM
+(`aws ssm put-parameter --name /deepsets/chat/origin-secret --type SecureString --value $s
+--overwrite`) and into the Worker (`$s | npx wrangler secret put CHAT_ORIGIN_SECRET`, from `web/`),
+then restart the Lambda, which reads it once at cold start
+(`aws lambda update-function-configuration --function-name deepsets-chat --description "..."`).
+Rate-limit counters restart too (the secret keys the visitor hash): harmless.
+
 **Chat limits** (decided 2026-12-06: 5 questions a minute and 60 a day per visitor, $1 a day for
 all model use). They are environment variables on the chat Lambda, read at start-up by
 `LimitSettings.from_env()` in `src/chat/limits.py` (defaults there):
@@ -150,16 +275,136 @@ all model use). They are environment variables on the chat Lambda, read at start
 |---|---|---|
 | `CHAT_RATE_PER_MINUTE` | 5 | questions per visitor per minute (then 429 with `Retry-After`) |
 | `CHAT_RATE_PER_DAY` | 60 | questions per visitor per UTC day |
+| `CHAT_FEEDBACK_PER_MINUTE` | 10 | thumbs up / down per visitor per minute (own counter) |
 | `CHAT_DAILY_CAP_USD` | 1.00 | all visitors together, per UTC day (then 503 `over_budget`) |
 | `CHAT_PRICE_INPUT_PER_MTOK` / `CHAT_PRICE_OUTPUT_PER_MTOK` | 0.10 / 0.50 | the model's $ per million tokens, to price usage; set to the real model's when one is chosen |
 
 To change one: edit the variable's `default` in `infra/chat/variables.tf` (`rate_per_minute`,
-`rate_per_day`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
+`rate_per_day`, `feedback_per_minute`, `daily_cap_usd`, `price_input_per_mtok`, `price_output_per_mtok`, and
 `max_concurrency`: chats running at once, default 5), then
 `terraform -chdir=infra/chat plan` and `apply`; the next cold start picks it up. Don't change it in the AWS console:
 Terraform would put it back. A "visitor" is a keyed hash of the IP (IPv6: its /64), never the
 IP itself. Today's spend, in micro-dollars:
 `aws dynamodb get-item --table-name deepsets-chat --key '{\"pk\":{\"S\":\"spend#YYYYMMDD\"}}'`.
+
+### F. Deploy the chat Lambda (goes live at once)
+The chat back end is `src/chat/` (FastAPI) on AWS Lambda, reached only through the Worker's
+`/api/*` proxy.
+
+**Normal way: GitHub.** Merge a pull request into `main` that touches the chat (`src/chat/`,
+`infra/chat/`, `pyproject.toml`/`uv.lock`, ...). `.github/workflows/chat.yml` runs the chat tests,
+`terraform fmt`/`validate`, then builds the package, `terraform plan` (shown in the run's
+Summary) and `apply` on `infra/chat`, and checks a turn through the site. Code, limits
+(`infra/chat/variables.tf`), alarms and queries all deploy this way. Pull requests run the
+checks only. CI's role can't change the chat Lambda's permissions boundary: widening what the
+Lambda may do (e.g. LLM access) is a local apply of `infra/account` first.
+
+**Laptop way** (the fallback, and for `infra/account` changes), from the repo root:
+
+**Preview first:** `uv run pytest tests/test_chat_*.py`, then the local server
+(`$env:CHAT_ORIGIN_SECRET = "dev"; uv run python -m uvicorn src.chat.app:create_default_app
+--factory --port 8000`) and either `curl` with `tests/fixtures/chat_request.json` or the site
+locally (`cd web; npm run dev -- --mode published`, which forwards `/api` to it).
+
+```powershell
+uv run python -m src.build_chat_lambda                 # build/chat-lambda.zip (same code -> same hash)
+terraform -chdir=infra/chat plan "-out=chat.tfplan"    # code change: source_code_hash; limits: environment
+terraform -chdir=infra/chat apply "chat.tfplan"
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+- `max_concurrency` defaults to `-1` (no reservation) until the Lambda concurrency quota is
+  raised (backend build plan 4.7); then set it to 5 in `infra/chat/variables.tf` and merge.
+- **Is the live Lambda the code in the repo?** Build, then plan: `No changes` means yes (the zip
+  is reproducible, so the same code gives the same `source_code_hash`). A `source_code_hash`
+  change with no code change means an earlier apply used a stale zip (e.g. code edited, apply run
+  without rebuilding): apply to bring it in line. When it was last deployed:
+  `aws lambda get-function --function-name deepsets-chat --query "Configuration.[LastModified,CodeSha256]"`.
+- After an apply, check it end to end: `curl.exe -s https://map.deepsets.io/api/v1/healthz`, the
+  chat `curl` above, and `aws logs tail /aws/lambda/deepsets-chat --since 5m --filter-pattern '"chat_turn"'`.
+- Logs: `aws logs tail /aws/lambda/deepsets-chat --since 30m` (kept 14 days); the Worker side:
+  `cd web; npx wrangler tail --format pretty`.
+- Undo: rebuild from the previous commit (`git checkout <commit> -- src/chat`) and apply again;
+  the zip is reproducible, so it is byte for byte the old package.
+- The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
+  the Function URL changes or the secret is rotated (section E).
+
+### G. Diagnose a broken chat (find which link fails)
+The chain: **browser → Worker (`map.deepsets.io/api/*`) → Lambda Function URL → FastAPI app →
+graph (`/graph/v1/`) + DynamoDB limits**. Test the links in order, from the repo root; the first
+one that fails is where the break is. Set once: `$env:AWS_PROFILE = "bra-admin"`.
+
+**1. Is the site (and the Worker) up?**
+```powershell
+curl.exe -sI https://map.deepsets.io/ | Select-String "HTTP/|content-security-policy"
+```
+`200` + the CSP header: Cloudflare, DNS, the certificate and the Worker's assets are fine.
+
+**2. Is the chat back end reachable through the Worker?** (no model, no quota; the smoke check
+runs this every 6 hours)
+```powershell
+curl.exe -s https://map.deepsets.io/api/v1/healthz       # {"ok":true}
+```
+
+**3. A full turn through the Worker, timed:**
+```powershell
+curl.exe -s -o NUL -w "status %{http_code} after %{time_total}s`n" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" https://map.deepsets.io/api/v1/chat
+```
+Healthy: `200`, then `meta` … `done`, events arriving as they are produced (not all at once).
+
+**4. Split the chain: the Lambda directly, with the secret** (bypasses the Worker entirely):
+```powershell
+$url = terraform -chdir=infra/chat output -raw function_url
+$s = aws ssm get-parameter --name /deepsets/chat/origin-secret --with-decryption --query Parameter.Value --output text
+curl.exe -N -H "X-Origin-Secret: $s" -H "Content-Type: application/json" --data "@tests/fixtures/chat_request.json" "${url}api/v1/chat"
+Remove-Variable s
+curl.exe -s -o NUL -w "without the secret: %{http_code}`n" -X POST "${url}api/v1/chat"     # 403 = reachable and guarded
+```
+- Step 4 streams but step 3 doesn't: the break is **between the Worker and the Lambda** (step 6).
+- Step 4 fails too: the break is **in the Lambda** (step 5).
+
+**5. The Lambda's side: its logs** (kept 14 days):
+```powershell
+aws logs tail /aws/lambda/deepsets-chat --since 30m                                  # everything
+aws logs tail /aws/lambda/deepsets-chat --since 30m --filter-pattern '"chat_turn"'   # one line per turn (5.1)
+aws lambda get-function --function-name deepsets-chat --query "Configuration.[State,LastUpdateStatus]"
+aws cloudwatch describe-alarms --alarm-name-prefix deepsets-chat --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+```
+Or, in the console: **CloudWatch → Logs Insights → Saved queries → `deepsets-chat/…`**
+(`errors-and-tracebacks`, `failed-turns`, `slowest-turns`, `turns-and-cost-per-day`; defined in
+`infra/chat/queries.tf`; they see the last 14 days).
+Look for `Traceback`, `ModuleNotFoundError` (a bad `CHAT_CORE` or package), `no graph available`
+(the graph fetch failed), `couldn't record chat spend` (DynamoDB). Fix the code or setting and
+redeploy (section F), or rebuild the previous commit to undo.
+
+**6. The Worker's side: its secrets and its log**
+```powershell
+cd web; npx wrangler secret list; cd ..      # CHAT_ORIGIN and CHAT_ORIGIN_SECRET must both be listed
+```
+Watch the Worker while you repeat step 3 in another terminal. **Its warnings can print header
+values, the secret included**, so filter the output and never paste it anywhere unredacted:
+```powershell
+cd web; npx wrangler tail --format pretty | ForEach-Object { ($_ -replace '[0-9a-fA-F]{32,}', '<redacted>') -replace 'raw bytes: "[^"]*"', 'raw bytes: <redacted>' }
+```
+`chat proxy: request to <host> failed: …` names the host the Worker tried: if it isn't
+`<id>.lambda-url.eu-west-2.on.aws`, re-set `CHAT_ORIGIN` **by pasting it at the prompt**
+(`npx wrangler secret put CHAT_ORIGIN`, value from
+`terraform -chdir=infra/chat output -raw function_url`).
+
+**What each symptom means**
+
+| Symptom (site or step 3) | Where | Fix |
+|---|---|---|
+| `502` "The chat service didn't answer." in **under a second** | Worker can't send to the Lambda: bad `CHAT_ORIGIN`, or a secret with a hidden BOM (section E) | Step 6: re-set the secret(s) by pasting; rotate if a secret was printed |
+| `502` "Chat is not configured." | A Worker secret is missing | `npx wrangler secret put CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` |
+| `403` through the site | The Worker's secret ≠ the Lambda's (SSM) | Rotate both (section E), restart the Lambda |
+| `502`/`500` from step 4 too | The Lambda itself | Step 5 (logs), then redeploy or undo (section F) |
+| `502` "The map data couldn't be loaded." | The Lambda can't read the live graph | `curl.exe -s https://map.deepsets.io/graph/v1/latest.json`; publish or roll back the graph (B, D) |
+| `429` with `Retry-After` | Per-visitor limit (5/min, 60/day) | Wait; limits in section E |
+| `503` `over_budget` / "Chat is resting for today." | The daily cap was reached | Today's spend: section E; it resets at midnight UTC |
+| Answer arrives all at once at the end | Something is buffering the stream | Compare step 3 with step 4 to see which side buffers |
+| The chat answers with canned example replies | The site was built without `--mode published` (mock chat) | Redeploy the site (section C) |
+| An `ALARM` email (`deepsets-chat-*`) or a failed `smoke` run | The alarm's description, or the failed step, names the failure | Start at step 5 (alarm) or the matching step above (smoke) |
 
 ### Step by step (same code; useful when one step needs a rerun or a flag)
 | Step | Command | Check |
@@ -196,14 +441,18 @@ mindmap
       src/resources/artist_merge_overrides.json
       versioned by git, recorded as gitCommit
     1 Bronze = raw
-      Scrape
-        src/data_crawlers
-        later src/scrapers, Lambda + Step Functions
-      Writes
-        1001_tracklist_htmls cache
-        data/raw/1001_tracklist_set_lists.csv
-        later bronze/html and bronze/runs
+      Scrape: src/scrapers
+        discover: 1 listing request per station
+        plan: recheck rules, cap 150
+        fetch: 1 page per 10 s
+        commit: parse, quality, manifest
+        local CLI or Lambda + Step Functions
+      Writes bronze/html and bronze/runs
+        sets, set_links, tracklists
+        set_index, fetch_log
+      Track processor: tracks_parsed
       Rule: immutable, never enriched
+      Legacy CSV still feeds silver
     2 Silver = clean facts
       uv run python -m src.main
       clean_data: split names, merge artists
@@ -243,7 +492,10 @@ mindmap
 
 The thread through all of it is **lineage**: the browser shows a `graphVersion` → its graph
 manifest names the silver `runId` → the silver manifest names the raw file and its SHA-256 →
-the raw file came from a scrape. Any map can be traced back to the exact input and code.
+the raw file came from a scrape. Any map can be traced back to the exact input and code. From
+bronze, the chain continues: the silver manifest lists every bronze `_manifest.json` it read →
+each names its `gitCommit`, parser version and counts → each `sets` row names the exact stored
+page (`source_html_key`) it was parsed from.
 
 ---
 
@@ -271,23 +523,77 @@ Version-controlled files that change how cleaning behaves:
 
 They are code, not data: their effect on a silver run is captured by `gitCommit` in its manifest.
 
-## Stage 1: bronze / raw (exists in legacy form; redesign in `docs/web_scraper_design.md`)
+## Stage 1: bronze / raw (exists since 2026-12-06; design in `docs/web_scraper_design.md`)
 **Purpose:** keep exactly what the sources said, so every later stage can be rebuilt from it.
+Commands: runbook S above.
 
-| | Today | Later (scraper design, stages 3–5) |
-|---|---|---|
-| Command | run the crawlers by hand | scheduled: EventBridge → Step Functions → Lambdas |
-| Code | `src/data_crawlers/scrape_live_1001tracklist_data.py`, `scrape_live_tracklist_data.py` | `src/scrapers/` (discover / fetch / parse per site), `bronze_store.py` |
-| Writes | `1001_tracklist_htmls/<set>.html` (cache), `1001Tracklist-BR-Index.html`, `data/raw/1001_tracklist_set_lists.csv`, `data/raw/live_tracklist_set_lists.csv` | `bronze/html/site=…/set_id=…/fetched=….html.gz` (immutable pages); `bronze/runs/site=…/channel=…/run=<runId>/` with `set_index.parquet`, `fetch_log.parquet`, `sets.parquet`, `set_tracks.parquet`, `quality.json`, `_manifest.json` (commit marker) |
-| Where | laptop | `s3://<private-bucket>/bronze/`, kept forever |
-| Checks | none | bronze data-quality checks; a failing run is never committed |
+**How a run works** (the same three steps locally and on AWS, `src/scrapers/cli.py`):
+
+```mermaid
+flowchart LR
+  L["listing request<br/>POST /ajax/get_data.php<br/>count=10,000,000"] --> P
+  B[(earlier runs:<br/>sets + set_index)] --> P
+  P["plan_step<br/>recheck rules, cap 150"] -->|plan.json| F
+  F["fetch_step x N<br/>1 page / 10 s"] -->|"bronze/html (gz)<br/>_work/fetch/NNNNN.json"| C
+  C["commit_step<br/>parse, quality"] -->|pass| M["tables + _manifest.json<br/>(run visible)"]
+  C -->|fail| Q["quality.json only<br/>(run invisible)"]
+```
+
+1. **Discover** (`sites/onethousandone.py: discover`): one POST to the station's listing
+   (`source_id` from `platforms.py`) returns every set: id, title, date, "IDed/total"
+   counts, link (title link, or the row's `onclick` `/tracklist/…` path). Sets found earlier
+   but never fetched (the backlog) are added.
+2. **Plan** (`recheck.py`): each set gets fetch / refetch / skip. New sets first (newest
+   first), then sets whose listing counts changed, then recent sets weekly, and sets with
+   unidentified tracks every 30 days (< 1 year old) or 180 days (1–3 years); complete or
+   frozen sets are skipped. At most 150 fetches per run; the rest are `over_cap` and come up
+   next run. Writes `set_index.parquet` and `_work/plan.json`.
+3. **Fetch** (`http.py: PoliteClient`): honest User-Agent, robots.txt, ≥ 8 s between requests,
+   back-off on 429/5xx. Each page is stored gzipped and never overwritten; bot-check pages are
+   not stored. 5 bot-check pages or 403s in a row stop the run.
+4. **Commit**: parse every stored page (`parse`: DJ, date, links, one row per track with raw
+   text, artist links and ID status), run the bronze checks (`quality.py`), write the tables,
+   then `_manifest.json` last. A run without a manifest is invisible to every reader.
+
+**Where it runs:** laptop (`data/raw/bronze/`) or AWS (`s3://<private-bucket>/bronze/`):
+EventBridge Scheduler → Step Functions (`deepsets-scraper`: a Map over stations, one at a time;
+per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lambdas
+(`deepsets-scraper-plan|fetch|commit`, one package). Terraform: `infra/pipeline/scraper.tf`.
+
+**Layout** (`bronze_store.py`; the full contract is in the scraper design):
+
+| Key | What |
+|---|---|
+| `bronze/html/site=<site>/set_id=<id>/fetched=<ts>.html.gz` | every fetched page, immutable |
+| `bronze/runs/site=<site>/platform=<station>/run=<runId>/set_index.parquet` | the listing and the plan's decision per set |
+| `…/fetch_log.parquet` | every request: status, outcome, page key, SHA-256 |
+| `…/sets.parquet` | one row per set: `set_id`, `platform`, `set_url`, DJ, date, counts, lineage |
+| `…/set_links.parquet` | YouTube / SoundCloud / Mixcloud / 1001.tl links |
+| `…/tracklists.parquet` | one row per track: `(set_id, track_position)`, raw text, artists, ID status |
+| `…/quality.json`, `…/_manifest.json` | checks; commit marker (written last) |
+| `…/_work/` | step-to-step state (plan, per-page fetch rows) |
+
+- **Current view:** the newest fetch of each set across committed runs (`current_view`).
+- **Track processor** (`src/scrapers/track_parser.py`): splits each raw track string into
+  artists, featured artists, title, remixers, remix type and labels, with a confidence;
+  `data/processed/tracks_parsed.parquet`.
+- **Supplementary sites:** ryser.id and Brizm land in the same layout (`site=ryser`,
+  `site=brizm`); private, not yet used by silver.
+- **Legacy (still the silver input until the backfill):**
+  `data/raw/1001_tracklist_set_lists.csv`, `1001_tracklist_htmls/` (the script that wrote them
+  was deleted 2026-12-14; `src/data_crawlers/` keeps only the livetracklist scraper).
 
 **Rules:** immutable (pages are never overwritten), never enriched (no genres, no communities).
 
 ## Stage 2: silver, the cleaned facts (exists since step 1.3)
 **Purpose:** one clean, deduplicated, typed table of set lists that every product can reuse.
 
-- **Command:** `uv run python -m src.main` (optionally `--raw-source <path or s3:// URI>`).
+- **Command:** `uv run python -m src.main` (optionally `--raw-source <path or s3:// URI>`, or
+  `--raw-source bronze --write-silver`; check bronze first with `src.check_bronze_clean`).
+- **From bronze:** `load_bronze_set_lists` maps bronze to the legacy columns; the track
+  processor's high/medium parses replace the regex split (`apply_parsed_tracks`): artist
+  columns are main artists only; `FeaturedArtists` keeps "ft." names for display (never
+  nodes); unreleased "ID - ID" rows stay (no artist, so no node) and are marked by `id_status`.
 - **Code path:** `load_raw_tracklists` (`src/utils/data_loading.py`) → `clean_data`
   (`src/clean_br_data.py`: split multi-artist names, fuzzy-merge artist spellings) →
   `write_silver_run` (`src/silver.py`).
@@ -312,7 +618,8 @@ They are code, not data: their effect on a silver run is captured by `gitCommit`
   (plan step 3.2); run folders never change, so syncing is safe.
 - **Checks (`src/silver_quality.py`, step 1.3b), before anything is written:**
   - critical (no run written): required columns; not empty; rows fell > 50% vs. the previous
-    run; nulls in `DJ`, `DJ0`, `Date`, `Number`; `Date` not ISO; `Number` < 1; `Artist0` null > 1%.
+    run; nulls in `DJ`, `DJ0`, `Date`, `Number`; `Date` not ISO; `Number` < 1; `Artist0` null > 1%
+    (rows marked as unreleased IDs don't count).
   - warn (run written, listed in the console): rows changed > 20%; `TrackName` null > 5%;
     duplicate `(DJ, Date, Number)` rows, with the affected sets.
   - Every result is stored in the manifest's `quality` block, with `previousRunId`.
@@ -426,7 +733,8 @@ computed in the browser.
 ## Which checks run when
 | When | Check | Code | Stops what |
 |---|---|---|---|
-| Scrape (later) | Bronze data quality | `src/scrapers/` | A bad run being committed |
+| Scrape | Bronze data quality: run completed, listing found sets, fetch and parse rates, keys and positions | `src/scrapers/quality.py` | A bad run being committed (and, on AWS, fails the execution → alert) |
+| Before bronze → silver | Clean + silver checks + graph build, writing nothing | `src/check_bronze_clean.py` | Partial bronze replacing silver |
 | Clean | Manifest last; unchanged data reused | `src/silver.py` | Half-written or duplicate runs |
 | Clean | Silver data quality: row counts, nulls, formats, duplicates | `src/silver_quality.py` | Bad data reaching gold |
 | Tests (`pytest`, `npm test`) | Golden file; unit tests | `tests/`, `web/src/**/*.test.ts` | Code drift between exporter and validator |

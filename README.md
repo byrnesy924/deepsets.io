@@ -1,16 +1,8 @@
-# Boiler-Room-Analytics
-Major TODO: Rename to deepsets, The map is the Set Map, and the AI is The Selector.
+# Deepsets.io
+This is the repository for [deepsets.io](https://map.deepsets.io).
 
-This repository contains a Community Analysis of the music played in Boiler Room DJ sets over time. In the future, I intent to mine out the genre of each community with NLP techniques.
+Deepsets is an AI Music search tool. Focussed on electronic dance music, it creates a network of connections between DJs based on the music that they play. Communities that form around subgenres, music movements, labels, and so on are mined out of the graph. An AI chatbot (called The Selector) allows users to easily search through the graph and discover new artists, DJ sets, and sounds.
 
-Click on the graphic below to check out and interact the network of artists
-<table style="width:100%;">
-  <tr valign="top">
-    <td align="center"><a href="https://hub.graphistry.com/graph/graph.html?dataset=a9604b01b4a84a0a82d1dba61fccb4d0&type=arrow&viztoken=c6c33a2d-984b-486b-955b-19e2ca78510b&usertag=4a751847-pygraphistry-0.34.17&splashAfter=1736163734&info=False&menu=False&showArrows=False&pointSize=0.7&edgeCurvature=0.0&edgeOpacity=0.5&pointOpacity=0.9" target="_blank"><img src="Images/br_analytics_screenshot.png" title="Click to open"></a>
-    <a href="https://hub.graphistry.com/graph/graph.html?dataset=dc93907254204c92a86b67fa958ee0c8" target="_blank">Demo: Interactive visualisation of Boiler Room tracklists</a> 
-    </td>
-  </tr>
-</table>
 
 # Tech Stack
 W.I.P as of 2026-11-20. Below is yet to be determined. In general, the goal is to do as much heavy lifting as possible offline and with the backend.
@@ -47,14 +39,14 @@ Given this was a relatively quick-and-dirty analysis mostly done for my interest
 I initially took a scripting approach, with the scripts operating in order. The scripts live in [src/](src/), and [src/main.py](src/main.py) wraps them and runs them together (see [Running Locally](#running-locally)). File paths are centralised in [src/utils/data_loading.py](src/utils/data_loading.py): raw inputs in `data/raw/` (read-only), derived outputs in `data/processed/`. Tests are in [tests/](tests/).
 
 #### 1. Scrape Tracklist data from 1001 tracklist
-The file [src/data_crawlers/scrape_live_1001tracklist_data.py](src/data_crawlers/scrape_live_1001tracklist_data.py) extracts the data from 1001 Tracklists.
-To do so, I found an index page for Boiler Room sets on 1001 Tracklist. The function `get_urls_for_boiler_rooms` extacts each of these sets and their URL. The object `OneThousandOneTrackListPage` and its methods contain the behaviour for extracting the traclist.
+The scraper in [src/scrapers/](src/scrapers/) extracts the data from 1001 Tracklists: it reads the Boiler Room listing, fetches each set page politely (robots.txt, a crawl delay, a daily request budget) and stores the pages and parsed tables as bronze, locally or in S3 on a daily AWS schedule. Design: [docs/web_scraper_design.md](docs/web_scraper_design.md). (The original script, `src/data_crawlers/scrape_live_1001tracklist_data.py`, was deleted on 2026-12-14.)
 
 #### 2. Clean Data and perform Fuzzy Mutching
 The [clean data script](src/clean_br_data.py) performs a few functions:
-- It performs some initial string cleaning and processing - fixing known encoding errors, removing words like Edit/Remix/Bootleg, and turning unknown placeholders (`ID`, `?`, blanks) and generic remix leftovers (`Original`, `Extended`, ...) into nulls.
-- It also splits out all the artists/remixers/B2B DJs for a song (on `&`, `and`, `x`, `b2b`), except for names listed in [src/resources/no_split_names.txt](src/resources/no_split_names.txt). In the final analysis, the DJ, the Artist(s) and the Remixer(s) of each track played are connected by typed edges. Doing this also aids in string cleaning
-- It then takes all the unique Artists (no matter what their envolvment) and scores every pair for (case-insensitive) string similarity. Pairs with more than 80% similarity are linked, linked names are grouped into clusters, and each cluster is replaced by its most frequent spelling. Manual corrections go in [src/resources/artist_merge_overrides.json](src/resources/artist_merge_overrides.json) (`never` / `always` merge a pair)
+- It performs some initial string cleaning and processing - repairing mojibake generically (UTF-8 read as cp1252, e.g. `FlÃ¼gel` → `Flügel`; a short hand list covers characters already lost to `?` when the pages were cached), and turning unknown placeholders (`ID`, `?`, `Unknown Artist`, `Unreleased`, blanks) and generic version words (`Original`, `Extended`, `Vocal`, ...) into nulls.
+- Remixers are read only from parentheticals that end in a remix keyword (`Remix`, `Edit`, `Flip`, `Rework`, `VIP`, `Dub`, ...), with word boundaries, so subtitles like `(Into Your Hands)` and `Dubplate` no longer create remixer nodes. Featured artists (`Artist ft. X - Title`, `(feat. X)`) go to separate `Featured0..N` columns; they are silver-only for now and not used by the graph or the genre search.
+- It also splits out all the artists/remixers/B2B DJs for a song (on `&`, `and`, `x`, `b2b`, `vs.`, `ft.`, `;`, ` + `, ` / `), except for names listed in [src/resources/no_split_names.txt](src/resources/no_split_names.txt). In the final analysis, the DJ, the Artist(s) and the Remixer(s) of each track played are connected by typed edges. Doing this also aids in string cleaning
+- It then takes all the unique Artists (no matter what their envolvment) and merges in tiers. Names that differ only in case, accents or punctuation (`JAY-Z` / `Jay Z`) always merge. Every pair is also scored for string similarity; pairs above 92% between names of at least 8 characters are linked (the old 80% cutoff merged many different artists, e.g. `Billy Turner` / `Molly Turner`), and pairs above 65% are saved to `FuzzyMatching.csv` for review. Linked names are grouped into clusters, and each cluster is replaced by its most frequent spelling. Manual corrections go in [src/resources/artist_merge_overrides.json](src/resources/artist_merge_overrides.json) (`never` / `always` merge a pair)
 
 I took the fuzzy matching approach to amend some of the data quality issues found in the 1001 tracklist data. Fuzzy matching is often not very precise (hence the name): setting the threshold too low will lead to completely different artists being merged together; setting it too high will limit the number of merges for artists that should be merged. In other words, you must trade off false-positives and false-negatives.
 In this context, over-merging artists is a greater risk. This could lead to additional "bridge" connections between communities in the graph, or incorrect artists being placed into communities, which would make communitiy detection more difficult, less precise, and less accurate.
@@ -82,8 +74,8 @@ The graph has one node per artist name and four typed, weighted edge types: `pla
 
 ## TODO List
 1. Create AWS Infrastructure to improve crawler and access to data
-  - Add Mixmag crawler
-  - Add Hoer crawler etc.
+  - ~~Add Mixmag, HÖR, ADE, The Lot Radio and Kiosk Radio crawlers~~ (1001tracklists, `--platform all`)
+  - Add Keep Hush, SECTION, Radio Rudina etc.
 2. ~~Change front end to sleek, Django/website ready visualisation~~ Done: 1.0 of front end complete
 3. ~~Greatly improve ability to graph / resources required~~ Done: Graph not rendered in browser but published by back end
 4. Develop GraphRAG solution

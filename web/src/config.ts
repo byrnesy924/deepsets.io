@@ -24,10 +24,12 @@ export const CHAT_URL: string | null =
   (import.meta.env.MODE === 'published' ? `${import.meta.env.BASE_URL}api/v1` : null);
 
 /**
- * Edge songs (stage 9). The plays API doesn't exist yet, so:
- * - VITE_PLAYS_URL (ends in /api/v1): the real API;
- * - otherwise, outside `--mode published`: made-up sample rows;
- * - otherwise (production): the feature is off. Never show sample songs to visitors.
+ * Edge songs (stage 9). VITE_PLAYS_URL (ends in /api/v1) overrides.
+ * - `--mode published`: `/api/v1`, answered by the site's Worker (worker/plays.ts); offered only
+ *   for a graph that has `playsHash`, i.e. one published with its plays;
+ * - otherwise: made-up sample rows. Never shown to visitors.
  */
-export const PLAYS_URL: string | null = import.meta.env.VITE_PLAYS_URL || null;
-export const PLAYS_MOCKED = PLAYS_URL === null && import.meta.env.MODE !== 'published';
+export const PLAYS_URL: string | null =
+  import.meta.env.VITE_PLAYS_URL ||
+  (import.meta.env.MODE === 'published' ? `${import.meta.env.BASE_URL}api/v1` : null);
+export const PLAYS_MOCKED = PLAYS_URL === null;

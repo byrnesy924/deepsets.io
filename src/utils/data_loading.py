@@ -89,6 +89,11 @@ class ProcessedDataPaths:
         return self.dir / "web" / "graph.v1.json"
 
     @property
+    def web_plays(self) -> Path:
+        """Folder of plays shards behind the graph's edges (src/web_plays.py)."""
+        return self.dir / "web" / "plays"
+
+    @property
     def web_graph_manifest(self) -> Path:
         """Lineage of the exported graph (silver run, flags, stability); uploaded on publish."""
         return self.dir / "web" / "graph.v1.manifest.json"
@@ -97,6 +102,17 @@ class ProcessedDataPaths:
     def web_layout_state(self) -> Path:
         """Previous layout (island keys and positions) so data refreshes keep the map stable."""
         return self.dir / "web" / "layout_state.json"
+
+    @property
+    def tracks_parsed(self) -> Path:
+        """Bronze track strings split into artists, title, remixers, labels
+        (``src/scrapers/track_parser.py``)."""
+        return self.dir / "tracks_parsed.parquet"
+
+    @property
+    def tracks_parsed_review(self) -> Path:
+        """Low-confidence rows of ``tracks_parsed``, for a human to check."""
+        return self.dir / "tracks_parsed_review.csv"
 
 
 @dataclass(frozen=True)
@@ -194,7 +210,7 @@ PATHS = ProjectPaths()
 def load_raw_tracklists(source: str | Path | None = None) -> pd.DataFrame:
     """Load scraped 1001tracklists set lists: the entry point of the analytics pipeline.
 
-    Scraping is a separate job (``src/data_crawlers``); analytics only reads its output. ``source``
+    Scraping is a separate job (``src/scrapers``); analytics only reads its output. ``source``
     is a local path or any URI pandas can read (e.g. ``s3://bucket/raw/sets.parquet`` with
     ``s3fs`` installed), so the scraper can move to a scheduled AWS job without changing callers.
     Defaults to ``PATHS.raw.tracklist_1001_set_lists``.
@@ -202,9 +218,115 @@ def load_raw_tracklists(source: str | Path | None = None) -> pd.DataFrame:
     source = PATHS.raw.tracklist_1001_set_lists if source is None else source
     if isinstance(source, Path) and not source.is_file():
         raise FileNotFoundError(
-            f"Raw tracklists not found at {source}. Run the scraper first: "
-            "uv run python -m src.data_crawlers.scrape_live_1001tracklist_data"
+            f"Raw tracklists not found at {source}. The scraper now writes bronze "
+            "(uv run python -m src.scrapers.cli run --platform BoilerRoom); "
+            "read it with: uv run python -m src.main --raw-source bronze"
         )
     if str(source).endswith(".parquet"):
         return pd.read_parquet(source)
     return pd.read_csv(source)
+
+
+# Legacy column -> bronze column (docs/web_scraper_design.md, bronze contract part 5).
+BRONZE_TO_LEGACY = {
+    "name_raw": "TrackName",
+    "artist_raw": "Artist",
+    "genre_raw": "Genre",
+    "track_position": "Number",
+    "dj_raw": "DJ",
+    "set_date": "Date",
+}
+
+
+def load_bronze_set_lists(
+    root: Path | None = None,
+    site: str = "1001tracklists",
+    platform: str = "BoilerRoom",
+    *,
+    storage=None,
+) -> tuple[pd.DataFrame, list[Path | str]]:
+    """The bronze current view as the legacy set-list columns ``clean_br_data`` expects.
+
+    Reads local bronze under ``root`` (default ``data/raw/``), or any ``storage`` from
+    ``src/storage.py``, e.g. ``S3Storage(bucket)`` for the bronze the AWS scraper writes.
+    Returns the frame (legacy columns first, then ``set_id``, ``site``, ``platform``,
+    ``set_url`` and the bronze track columns) and the manifests of the bronze runs read, for
+    the silver lineage record: local paths, or ``s3://bucket/key`` strings.
+    """
+    from src.scrapers.bronze_store import MANIFEST, BronzeStore, RunRef
+    from src.storage import LocalStorage
+
+    root = PATHS.raw.dir if root is None else Path(root)
+    store = BronzeStore(storage or LocalStorage(root))
+    where = f"s3://{storage.bucket}" if hasattr(storage, "bucket") else str(root)
+    view = store.current_view(site, platform)
+    if view["sets"].empty:
+        raise FileNotFoundError(
+            f"No committed bronze runs for {site}/{platform} under {where}. Run: "
+            "uv run python -m src.scrapers.cli run --platform " + platform
+        )
+    sets = view["sets"][["set_id", "site", "platform", "set_url", "dj_raw", "set_date"]]
+    df = view["tracklists"].drop(columns=["run_id"]).merge(sets, on="set_id", how="inner")
+    df = df.rename(columns=BRONZE_TO_LEGACY)
+    df["Date"] = pd.to_datetime(df["Date"]).dt.strftime("%Y-%m-%d")
+    legacy = list(BRONZE_TO_LEGACY.values())
+    df = df[legacy + [c for c in df.columns if c not in legacy]]
+    run_ids = sorted(set(view["sets"]["run_id"]))
+    keys = [RunRef(site, platform, r).key(MANIFEST) for r in run_ids]
+    manifests = (
+        [f"{where}/{k}" for k in keys] if hasattr(storage, "bucket") else [root / k for k in keys]
+    )
+    return df.reset_index(drop=True), manifests
+
+
+def tracklists_sources() -> list[tuple[str, str]]:
+    """``(site, platform)`` for every 1001tracklists platform (src/scrapers/platforms.py)."""
+    from src.scrapers.platforms import PLATFORMS
+
+    return [(p.site, p.platform) for p in PLATFORMS]
+
+
+def ryser_sources() -> list[tuple[str, str]]:
+    """``(site, platform)`` for every ryser.id platform (src/scrapers/sites/ryser.py)."""
+    from src.scrapers.sites import ryser
+
+    return [(p.site, p.platform) for p in ryser.PLATFORMS]
+
+
+def dedupe_bronze_sets(df: pd.DataFrame) -> pd.DataFrame:
+    """One copy of each ``set_id``, with every platform it was listed under in ``platforms``.
+
+    A set can sit in more than one platform's runs, e.g. a ryser.id "Awakenings ADE" set found
+    by both the ``ADE`` and the ``Awakenings`` searches. The copy kept is the one under the
+    alphabetically first platform, so the result does not depend on load order. This is
+    within one site; the same set on two sites is matched in silver (scraper design, stage 6).
+    """
+    if df.empty:
+        return df.assign(platforms=pd.Series(dtype="object"))
+    listed = df.groupby("set_id")["platform"].agg(lambda s: "|".join(sorted(set(s))))
+    first = df.groupby("set_id")["platform"].transform("min")
+    out = df[df["platform"] == first].copy()
+    out["platforms"] = out["set_id"].map(listed)
+    return out.reset_index(drop=True)
+
+
+def load_bronze_sources(
+    sources: list[tuple[str, str]], root: Path | None = None, *, storage=None
+) -> tuple[pd.DataFrame, list[Path | str]]:
+    """``load_bronze_set_lists`` over several ``(site, platform)`` pairs, de-duplicated by set.
+
+    Pairs with no committed runs are skipped; at least one must have data. Returns the frame
+    (same columns plus ``platforms``) and every manifest read, for the silver lineage record.
+    """
+    frames, manifests, missing = [], [], []
+    for site, platform in sources:
+        try:
+            df, read = load_bronze_set_lists(root, site, platform, storage=storage)
+        except FileNotFoundError:
+            missing.append(f"{site}/{platform}")
+            continue
+        frames.append(df)
+        manifests.extend(read)
+    if not frames:
+        raise FileNotFoundError(f"No committed bronze runs for any of: {', '.join(missing)}")
+    return dedupe_bronze_sets(pd.concat(frames, ignore_index=True)), manifests

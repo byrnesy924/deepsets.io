@@ -262,6 +262,13 @@ Cost is a first-class requirement. Rules for every design choice:
     token counts, with prompt caching; the model choice dominates cost. The only back-end change
     is that credential (SSM parameter or Bedrock permission on the chat role) plus the provider's
     monthly limit; the phase 4 caps (daily spend, concurrency) apply from the first real call.
+    - **Cancellation (contract 6.6 #7):** Lambda keeps a streaming function running after the
+      client leaves, so add an explicit cancel: `POST /api/v1/chat/cancel {messageId}` writes
+      `cancel#<messageId>` (TTL) to `deepsets-chat`; the front end's Stop button calls it, and
+      the Worker calls it when the visitor's connection drops mid-stream (it learns `messageId`
+      from `meta`); the harness checks the flag every 1-2 s while the core runs and closes the
+      core (its ``finally`` stops the model call). A contract change: both design docs,
+      `contract.ts` / the chat transport, `src/chat/`.
 
 # Front end ↔ back end contract
 **Kept identical in `docs/front_end_design.md` and `docs/backend_deisgn.md`; change both
@@ -354,11 +361,12 @@ The front end never computes edges, communities or positions. If a feature needs
 | `POST /chat` | streamed answer (SSE), see part 6 | GraphRAG chat |
 | `POST /chat/feedback` | `204`, see part 6.5 | thumbs up / down |
 
-**Edge plays (proposed, stage 9):** the plays behind one edge, so the front end can show why two
+**Edge plays (stage 9; implemented 2026-12-08):** the plays behind one edge, so the front end can show why two
 artists are linked.
-- `GET` takes `type`, `source`, `target` (the edge's identity in the graph), optional `limit`
-  (default 50) and `cursor`. `POST …:batch` takes `{ edges: [{type, source, target}], limit }`
-  (≤ 50 edges, per-edge `limit` default 20) and returns `{ results: [...] }`, one per edge in
+- `GET` takes `graphVersion` (of the loaded map), `type`, `source`, `target` (the edge's identity
+  in the graph), optional `limit` (default 50, max 100) and `cursor`. `POST …:batch` takes
+  `{ graphVersion, edges: [{type, source, target}], limit }` (≤ 50 edges, per-edge `limit`
+  default 20) and returns `{ results: [...] }`, one per edge in
   request order.
 - Response per edge: `{ graphVersion, edge: {type, source, target}, total, plays: [...], nextCursor? }`.
   `total` equals the edge's `weight` in that graph version.
@@ -366,6 +374,12 @@ artists are linked.
   has several names for a joint set. A set has no id in the data, so it is DJ + date (`setKey` is
   optional, for grouping).
 - Immutable per `graphVersion`, with an `ETag`. An edge not in that version returns `404`.
+- Served by the site's Worker (`web/worker/plays.ts`) from R2, not by the chat Lambda. The
+  exporter builds the plays from the same rows as the edge weights (`src/web_plays.py`), in up to
+  256 shard files; the publisher puts them at `plays/v1/<graphVersion>/<shard>.json` before moving
+  `latest.json`, and retention deletes them with their graph. Those files are never served as such.
+- The graph payload carries `playsHash` (additive to v1): a changed title or date gives a new
+  `graphVersion` even if no edge changes, and the front end offers songs only when it is present.
 
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.
@@ -503,7 +517,11 @@ only; failures are silent (logged in the console).
    with `user`, within limits) and re-apply the system prompt and limits every turn, since
    the client could edit earlier assistant turns.
 7. **Cancellation:** when the client disconnects, stop the model call promptly so a cancelled
-   turn stops costing money.
+   turn stops costing money. *Known limitation (2026-12-06):* AWS Lambda doesn't stop or notify
+   a response-streaming function when the client disconnects, so today a cancelled turn runs to
+   completion; its cost is counted against the daily cap and bounded by `max_tokens`, the
+   function timeout and the concurrency limit. Planned fix: an explicit
+   `POST /api/v1/chat/cancel {messageId}` (back-end design TODO 11).
 8. **Limits:** 2,000 characters per user message (`too_long`); per-client rate limit with
    `Retry-After`; a global daily cost cap (`over_budget`). Check them before streaming starts.
 9. **Security:** keys stay server-side; the API is same origin as the site (the site's Worker

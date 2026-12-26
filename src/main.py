@@ -1,10 +1,12 @@
 """Analytics pipeline: raw tracklists -> clean -> genres -> graph -> Graphistry.
 
-Scraping is NOT run here. The scrapers in ``src/data_crawlers`` are separate jobs (later, scheduled
-AWS jobs) that publish raw set lists; this pipeline only reads them via ``load_raw_tracklists``.
+Scraping is NOT run here. The scrapers in ``src/scrapers`` are separate jobs (scheduled on
+AWS) that publish raw set lists; this pipeline only reads them via ``load_raw_tracklists``.
 
     uv run python -m src.main                                  # local data/raw/ file
     uv run python -m src.main --raw-source s3://bucket/key.csv # any pandas-readable URI
+    uv run python -m src.main --raw-source bronze --write-silver             # local bronze
+    uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # S3 bronze
 """
 
 import argparse
@@ -12,12 +14,13 @@ import logging
 
 import graphistry
 
-from src.clean_br_data import clean_data
+from src.clean_br_data import clean_data, load_no_split_names
 from src.genre_download_script import discogs_functional_flow, spotify_functional_flow
 from src.network_analytics import assign_communities, create_edglist, register_graphistry
+from src.scrapers.track_parser import parse_bronze_set_lists
 from src.silver import write_silver_run
 from src.silver_quality import format_failures
-from src.utils.data_loading import PATHS, load_raw_tracklists
+from src.utils.data_loading import PATHS, load_bronze_set_lists, load_raw_tracklists
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -36,20 +39,62 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--raw-source",
         default=PATHS.raw.tracklist_1001_set_lists,
-        help="Path or URI of scraped set lists (default: PATHS.raw.tracklist_1001_set_lists)",
+        help=(
+            "Path or URI of scraped set lists (default: PATHS.raw.tracklist_1001_set_lists), "
+            "or 'bronze' for the bronze current view in data/raw/bronze/"
+        ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--write-silver",
+        action="store_true",
+        help=(
+            "required with --raw-source bronze: allow a new silver run from bronze data. "
+            "Check first with: uv run python -m src.check_bronze_clean"
+        ),
+    )
+    parser.add_argument(
+        "--s3",
+        metavar="BUCKET",
+        help=(
+            "with --raw-source bronze: read the bronze the AWS scraper wrote in this bucket "
+            "(terraform output private_bucket) instead of data/raw/bronze/; nothing is downloaded"
+        ),
+    )
+    args = parser.parse_args()
+    if args.s3 and str(args.raw_source) != "bronze":
+        parser.error("--s3 needs --raw-source bronze")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if str(args.raw_source) == "bronze" and not args.write_silver:
+        raise SystemExit(
+            "Bronze data would become a new silver run. Check it first (writes nothing): "
+            "uv run python -m src.check_bronze_clean"
+            + (f" --s3 {args.s3}" if args.s3 else "")
+            + "; then rerun with --write-silver."
+        )
     register_graphistry()
 
-    raw_df = load_raw_tracklists(args.raw_source)
+    parsed_tracks = None
+    if str(args.raw_source) == "bronze":
+        storage = None
+        if args.s3:
+            from src.storage import S3Storage
+
+            storage = S3Storage(args.s3)
+        # Inputs are the bronze run manifests read (s3:// URIs for S3), kept as silver lineage.
+        raw_df, inputs = load_bronze_set_lists(storage=storage)
+        # Parse the track strings of exactly these rows (never a stale tracks_parsed file).
+        parsed_tracks = parse_bronze_set_lists(raw_df, load_no_split_names())
+        parsed_tracks.to_parquet(PATHS.processed.tracks_parsed, index=False)
+    else:
+        raw_df, inputs = load_raw_tracklists(args.raw_source), [args.raw_source]
     logger.info(f"Loaded raw tracklists: {raw_df.shape}")
-    df = clean_data(raw_df, save_visualisation=True)
+    df = clean_data(raw_df, save_visualisation=True, parsed_tracks=parsed_tracks)
     # Versioned silver snapshot (input to src.export_web_graph); legacy parquet still written.
-    silver_run, written = write_silver_run(df, inputs=[args.raw_source])
+    silver_run, written = write_silver_run(df, inputs=inputs)
     print(f"Silver run={silver_run.run_id} ({'written' if written else 'unchanged, reused'})")
     if warnings := format_failures(silver_run.manifest.get("quality", {}).get("checks", [])):
         print(f"Silver quality warnings:\n{warnings}")
