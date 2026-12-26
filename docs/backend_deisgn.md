@@ -17,8 +17,8 @@ Stage-by-stage map of commands, code and files, with a mind map: [pipeline_map.m
 | Layer | What | Here | Where |
 |---|---|---|---|
 | **Bronze** (= raw) | Exactly what each source returned, never edited | Scraped HTML and per-run parsed rows (`docs/web_scraper_design.md`); today `data/raw/`. Later also the raw Discogs/Spotify responses | `s3://<private-bucket>/bronze/`, kept forever |
-| **Silver** | Cleaned, typed, deduplicated facts, reusable by every product | `clean_data` output as immutable runs (`src/silver.py`); later a genres table built from the API responses in bronze | `s3://<private-bucket>/silver/` |
-| **Gold** | A product for one consumer: opinionated, rebuildable from silver | The web graph: edges, communities, layout → `graph/v1/<graphVersion>.json`, plus its layout state | public bucket `graph/`, private `web-state/` |
+| **Silver** | Cleaned, typed, deduplicated facts, reusable by every product | `clean_data` output as immutable runs (`src/silver.py`), and from bronze a `sets_table` (one row per set, `src/silver_sets.py`); later a genres table built from the API responses in bronze | `s3://<private-bucket>/silver/` |
+| **Gold** | A product for one consumer: opinionated, rebuildable from silver | The web graph: edges, communities, layout → `graph/v1/<graphVersion>.json`, with its edge plays and artist sets (`.sets.json`), plus its layout state | public bucket `graph/`, private `web-state/` |
 
 - Nothing is enriched in bronze, so a cleaning bug can always be fixed by re-running from it.
 - Communities and layout are modelling choices, so they live in gold. One silver run can give

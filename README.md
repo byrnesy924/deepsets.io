@@ -31,7 +31,7 @@ Data moves through three layers (a "medallion" layout). Each layer is built only
 | Layer | What it holds | Produced by |
 |---|---|---|
 | **Bronze** | Exactly what the sources said: gzipped pages (never overwritten) and parsed tables | `src/scrapers/` |
-| **Silver** | One clean, deduplicated table of set lists, as versioned runs | `src/clean_br_data.py`, `src/silver.py` |
+| **Silver** | One clean, deduplicated table of set lists, plus one row per set (`sets_table`), as versioned runs | `src/clean_br_data.py`, `src/silver.py`, `src/silver_sets.py` |
 | **Gold** | Products built from silver: the web graph, the edge plays, the chat's set lists | `src/export_web_graph.py`, `src/export_chat_sets.py` |
 
 ```mermaid
@@ -63,12 +63,12 @@ The step-by-step runbook (every command, every file written, which check runs wh
 |---|---|
 | [src/scrapers/](src/scrapers/) | The scraper: station list, polite HTTP client, per-site parsers ([sites/](src/scrapers/sites/)), bronze store, quality gate, track processor, CLI and the Lambda handlers |
 | [src/set_dates/](src/set_dates/) | Dates undated sets (Brizm, ryser.id) by matching them to dated 1001tracklists sets |
-| [src/clean_br_data.py](src/clean_br_data.py), [src/silver.py](src/silver.py), [src/silver_quality.py](src/silver_quality.py), [src/check_bronze_clean.py](src/check_bronze_clean.py) | Cleaning, versioned silver runs, silver data-quality checks, and a check-only run on bronze |
-| [src/network_analytics.py](src/network_analytics.py), [src/web_communities.py](src/web_communities.py), [src/web_layout.py](src/web_layout.py), [src/web_plays.py](src/web_plays.py) | Typed edges, warm-started Leiden communities, the stable island layout, and the songs behind each edge |
+| [src/clean_br_data.py](src/clean_br_data.py), [src/silver.py](src/silver.py), [src/silver_quality.py](src/silver_quality.py), [src/silver_sets.py](src/silver_sets.py), [src/check_bronze_clean.py](src/check_bronze_clean.py) | Cleaning, versioned silver runs, silver data-quality checks, the per-set table, and a check-only run on bronze |
+| [src/network_analytics.py](src/network_analytics.py), [src/web_communities.py](src/web_communities.py), [src/web_layout.py](src/web_layout.py), [src/web_plays.py](src/web_plays.py), [src/web_sets.py](src/web_sets.py) | Typed edges, warm-started Leiden communities, the stable island layout, the songs behind each edge, and each artist's sets |
 | [src/export_web_graph.py](src/export_web_graph.py), [src/graph_contract.py](src/graph_contract.py), [src/publish_graph.py](src/publish_graph.py), [src/refresh_web_graph.py](src/refresh_web_graph.py) | Export the web graph, validate it, publish it (or roll back), and one command that runs clean, export and publish |
 | [src/chat/](src/chat/), [src/export_chat_sets.py](src/export_chat_sets.py), [src/chat_local.py](src/chat_local.py) | The chat back end, its set-list data, and a local server to develop it |
 | [src/storage.py](src/storage.py), [src/build_scraper_lambda.py](src/build_scraper_lambda.py), [src/build_chat_lambda.py](src/build_chat_lambda.py) | Local-or-S3 storage with the same interface, and reproducible Lambda zips |
-| [src/main.py](src/main.py), [src/genre_download_script.py](src/genre_download_script.py), [src/data_crawlers/](src/data_crawlers/) | The original pipeline runner, the Spotify/Discogs genre script and a livetracklist scraper (legacy; see below) |
+| [src/main.py](src/main.py), [src/genre_download_script.py](src/genre_download_script.py) | The original pipeline runner and the Spotify/Discogs genre script (legacy; see below) |
 | [src/utils/data_loading.py](src/utils/data_loading.py), [src/resources/](src/resources/), [src/config.py](src/config.py) | All file paths (`PATHS`), the hand-maintained cleaning inputs, and `SEED` |
 | [web/](web/) | The front end ([src/](web/src/)) and the Cloudflare Worker ([worker/](web/worker/)) |
 | [infra/](infra/) | Terraform stacks: `bootstrap` (state bucket), `account` (budgets, alerts, GitHub roles), `pipeline` (private bucket, scraper), `edge` (Cloudflare zone and R2), `chat` (Lambda, DynamoDB, alarms) |
@@ -109,11 +109,12 @@ Fuzzy matching is not very precise (hence the name): a low threshold merges comp
 - **Export:** `uv run python -m src.export_web_graph` writes `graph.v1.json` (versioned `graphVersion = <time>-<sha8>`), a manifest and the layout state. The browser does no graph computation.
 - **Publish:** `src.publish_graph` validates the file ([graph_contract.py](src/graph_contract.py)), uploads the immutable versioned file, reads it back, and only then moves the `latest.json` pointer. Unchanged data is skipped, `rollback` repoints to an older version, and the newest 10 versions are kept.
 - **Edge plays:** the songs behind each link are exported as up to 256 small shard files ([web_plays.py](src/web_plays.py)) that the Worker reads on demand.
+- **Artist sets:** each artist's sets (as DJ, and where their tracks were played) go in one small file next to the graph ([web_sets.py](src/web_sets.py)), with titles and YouTube links from the silver `sets_table` ([silver_sets.py](src/silver_sets.py)).
 - **Chat data:** [export_chat_sets.py](src/export_chat_sets.py) writes every set and its tracklist, from the same silver run as the graph, so its names are the map's node ids.
 - **Legacy visualisation:** `src.main` still runs a weighted, seeded Louvain detection and plots it with Graphistry. In my experience Graphistry visualises large graphs better than most Python packages, although its aesthetic can be underwhelming. This is not on the web path.
 
 ### 5. Front end and edge
-[web/](web/) downloads `latest.json`, follows it to the graph file, validates it (`parseGraphPayload`), and draws it with Sigma.js: search, islands, filters by edge type, shortest paths between artists, and the songs behind a link. The Cloudflare Worker ([web/worker/](web/worker/)) serves the site with strict security headers, reads graph and play files from R2, and passes `/api/*` to the chat Lambda. The graph file format is a contract shared by the exporter and the browser ([docs/front_end_design.md](docs/front_end_design.md)); changing it means changing both together.
+[web/](web/) downloads `latest.json`, follows it to the graph file, validates it (`parseGraphPayload`), and draws it with Sigma.js: search, islands, filters by edge type, shortest paths between artists, the songs behind a link, and each artist's sets with YouTube and tracklist links. The Cloudflare Worker ([web/worker/](web/worker/)) serves the site with strict security headers, reads graph and play files from R2, and passes `/api/*` to the chat Lambda. The graph file format is a contract shared by the exporter and the browser ([docs/front_end_design.md](docs/front_end_design.md)); changing it means changing both together.
 
 ### 6. Chat: The Selector
 A question goes browser → Worker (adds a shared secret, so direct calls to the Lambda get a 403) → FastAPI app → harness, which guarantees exactly one answer or one error per turn and streams events (`meta`, `status`, `delta`, `suggestions`, `done`, ...). The core ([src/chat/core.py](src/chat/core.py)) runs three Haiku agents ([agents.py](src/chat/agents.py)):
