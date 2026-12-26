@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -267,8 +268,9 @@ def resolve_artist(client: SpotifyClient, artist: str, tracks: Iterable[str]) ->
     return ArtistLookup(artist, status)
 
 
-def fill_artist_details(client: SpotifyClient, lookups: list[ArtistLookup]) -> None:
-    """Genres, popularity and followers for every matched lookup, 50 IDs per request."""
+def fill_artist_details(client: SpotifyClient, lookups: list[ArtistLookup]) -> set[str]:
+    """Genres, popularity and followers for every matched lookup, 50 IDs per request. Returns
+    the IDs Spotify answered for (an ID it no longer knows is left out)."""
     ids = list(dict.fromkeys(lk.spotify_artist_id for lk in lookups if lk.spotify_artist_id))
     details: dict[str, dict] = {}
     for start in range(0, len(ids), ARTIST_BATCH):
@@ -284,6 +286,7 @@ def fill_artist_details(client: SpotifyClient, lookups: list[ArtistLookup]) -> N
             lk.genres = [g.strip().lower() for g in a.get("genres") or [] if g.strip()]
             lk.popularity = a.get("popularity")
             lk.followers = (a.get("followers") or {}).get("total")
+    return set(details)
 
 
 # --- Candidates, overrides and the current view ---------------------------------------------
@@ -329,21 +332,50 @@ def load_artist_lookups(storage: Storage) -> pd.DataFrame:
     return df[~stale_rule].reset_index(drop=True)
 
 
-def due(names: Iterable[str], known: pd.DataFrame, now: datetime | None = None) -> list[str]:
-    """Names never looked up, matched more than REFRESH_DAYS ago, or not matched more than
-    RETRY_DAYS ago."""
+NEW, RETRY, REFRESH = "new", "retry", "refresh"  # also the order they are worked through
+SPREAD = 1 / 6  # windows vary by up to ±1/6 per artist: 90 ± 15 days, 30 ± 5 days
+
+
+def _spread_days(name: str, window: int) -> float:
+    """A fixed offset per artist (from a hash of the name, so it is the same on every run), so
+    answers fetched on the same day do not all go stale on the same day."""
+    unit = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:4], "big") / 2**32
+    return (unit * 2 - 1) * window * SPREAD
+
+
+@dataclass(frozen=True)
+class Due:
+    name: str
+    kind: str  # NEW | RETRY | REFRESH
+    previous: object | None = None  # the last answer (a row of ``load_artist_lookups``)
+
+
+def plan_lookups(
+    names: Iterable[str], known: pd.DataFrame, now: datetime | None = None
+) -> list[Due]:
+    """Who to look up, in order: names never looked up, then unmatched answers older than
+    RETRY_DAYS, then matched answers older than REFRESH_DAYS (each window ± its spread). A
+    refresh reuses the saved Spotify ID; only new names and retries are searched."""
     now = now or datetime.now(UTC)
-    last = {r.artist: (r.status, r.fetched_at) for r in known.itertuples()}
-    out = []
+    last = {r.artist: r for r in known.itertuples()}
+    plan: dict[str, list[Due]] = {NEW: [], RETRY: [], REFRESH: []}
     for name in names:
-        if name not in last:
-            out.append(name)
+        prev = last.get(name)
+        if prev is None:
+            plan[NEW].append(Due(name, NEW))
             continue
-        status, at = last[name]
-        window = REFRESH_DAYS if status == "matched" else RETRY_DAYS
-        if now - at.to_pydatetime() > timedelta(days=window):
-            out.append(name)
-    return out
+        matched = prev.status == "matched"
+        window = REFRESH_DAYS if matched else RETRY_DAYS
+        age = (now - prev.fetched_at.to_pydatetime()) / timedelta(days=1)
+        if age > window + _spread_days(name, window):
+            kind = REFRESH if matched and prev.spotify_artist_id else RETRY
+            plan[kind].append(Due(name, kind, prev))
+    return plan[NEW] + plan[RETRY] + plan[REFRESH]
+
+
+def due(names: Iterable[str], known: pd.DataFrame, now: datetime | None = None) -> list[str]:
+    """The names ``plan_lookups`` would look up, in its order."""
+    return [d.name for d in plan_lookups(names, known, now)]
 
 
 # --- Run ------------------------------------------------------------------------------------
@@ -363,6 +395,27 @@ def _write_part(storage: Storage, run_id: str, part: int, client: SpotifyClient,
     client.responses.clear()
 
 
+def _first_answer(
+    client: SpotifyClient, d: Due, cands: dict[str, list[str]], overrides: dict[str, str | None]
+) -> ArtistLookup:
+    """An override, a refresh of the saved ID (no search), or a search."""
+    if d.name in overrides:
+        oid = overrides[d.name]
+        status = "matched" if oid else "override_none"
+        return ArtistLookup(d.name, status, "override", spotify_artist_id=oid)
+    if d.kind == REFRESH:
+        prev = d.previous
+        return ArtistLookup(
+            d.name,
+            "matched",
+            prev.match_method,
+            prev.spotify_artist_id,
+            prev.spotify_name,
+            matched_track=prev.matched_track,
+        )
+    return resolve_artist(client, d.name, cands[d.name])
+
+
 def run(
     client: SpotifyClient,
     storage: Storage,
@@ -375,11 +428,12 @@ def run(
     overrides: dict[str, str | None] | None = None,
     run_id: str | None = None,
 ) -> dict:
-    """Look up every due candidate (up to ``limit``), writing a bronze part every PART_SIZE.
+    """Look up every due candidate (up to ``limit``; order and rules in ``plan_lookups``),
+    writing a bronze part every PART_SIZE.
     With ``max_minutes``, no new part is started after that long (a part takes ~3 minutes)."""
     run_id = run_id or make_run_id()
     overrides = overrides or {}
-    todo = due(cands, load_artist_lookups(storage))
+    todo = plan_lookups(cands, load_artist_lookups(storage))
     todo = todo[:limit] if limit else todo
     counts: Counter = Counter()
     part, written, stopped = 0, 0, None
@@ -390,20 +444,16 @@ def run(
                 stopped = f"time budget of {max_minutes} min used; the rest is due next run"
                 logger.info(stopped)
                 break
-            batch: list[ArtistLookup] = []
-            for name in todo[start : start + PART_SIZE]:
-                if name in overrides:
-                    oid = overrides[name]
-                    lk = ArtistLookup(
-                        name,
-                        "matched" if oid else "override_none",
-                        "override",
-                        spotify_artist_id=oid,
-                    )
-                else:
-                    lk = resolve_artist(client, name, cands[name])
-                batch.append(lk)
-            fill_artist_details(client, batch)
+            chunk = todo[start : start + PART_SIZE]
+            batch = [_first_answer(client, d, cands, overrides) for d in chunk]
+            known_ids = fill_artist_details(client, batch)
+            # A refreshed ID Spotify no longer knows (artist removed or merged): search again.
+            for i, (d, lk) in enumerate(zip(chunk, batch, strict=True)):
+                if d.kind == REFRESH and lk.match_method != "override":
+                    if lk.spotify_artist_id not in known_ids:
+                        batch[i] = resolve_artist(client, d.name, cands[d.name])
+                        fill_artist_details(client, [batch[i]])
+            counts.update(d.kind for d in chunk)
             part += 1
             _write_part(storage, run_id, part, client, batch)
             written += len(batch)
@@ -467,11 +517,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("no silver run: build one with uv run python -m src.main")
     cands = candidates(pd.read_parquet(silver.data_path))
     storage = LocalStorage(PATHS.raw.dir)
-    todo = due(cands, load_artist_lookups(storage))
-    no_tracks = sum(1 for n in todo if not cands[n])
+    todo = plan_lookups(cands, load_artist_lookups(storage))
+    kinds = Counter(d.kind for d in todo)
     print(
-        f"silver run={silver.run_id}: {len(cands)} names, {len(todo)} due "
-        f"({no_tracks} with no track credit: name search only)"
+        f"silver run={silver.run_id}: {len(cands)} names, {len(todo)} due: "
+        f"{kinds[NEW]} new, {kinds[RETRY]} retries, {kinds[REFRESH]} refreshes (ID only, "
+        f"~{-(-kinds[REFRESH] // ARTIST_BATCH)} requests)"
     )
     if args.dry_run:
         return 0

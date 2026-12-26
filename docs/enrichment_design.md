@@ -116,9 +116,15 @@ the backend doc already suggests for extra chat data, so the graph payload stays
 ## Phase 1: 1001tracklists + Spotify
 1. **1001tracklists tags.** Read `genre_raw` from bronze, join it to silver tracks by
    `set_id` and position, and write it as `track` rows. No requests.
-2. **Spotify candidates.** Unique artists (`Artist0..8`, `DJ0..3`) from silver, minus those
-   looked up within the refresh window (90 days; no-match retried after 30). For each, up to 3
-   of their tracks, most played first.
+2. **Spotify candidates.** Unique artists, remixers and DJs from silver, with up to 3 of their
+   tracks, most played first. Who is looked up (`plan_lookups`), in this order:
+   - **new**: never looked up: searched;
+   - **retry**: no match / ambiguous / "never" override older than 30 days ± 5: searched;
+   - **refresh**: matched older than 90 days ± 15: the saved ID only, through
+     `GET /artists?ids=` (50 per request, no search); searched again only if Spotify no longer
+     knows the ID.
+   The ± is a fixed offset per artist (a hash of the name), so a day's answers go stale over a
+   month, not all at once. Name-only matches the name rule now rejects count as new.
 3. **Resolve the artist ID** through a track search (`track:"T" artist:"A"`), taking the ID of
    the matching artist in the result, not the first one listed. Fallback: `type=artist` search,
    accepted only on an exact normalised name match. Overrides in

@@ -221,19 +221,62 @@ def test_candidates_include_djs_and_remixers_with_most_played_tracks_first():
     assert set(c) == {"X", "Y", "R", "D"}
 
 
-def test_due_uses_refresh_and_retry_windows():
-    now = datetime(2026, 12, 26, tzinfo=UTC)
-    known = pd.DataFrame(
+def _known(now, rows):
+    """rows: (artist, status, days ago, spotify id)."""
+    return pd.DataFrame(
         {
-            "artist": ["fresh", "stale", "miss_recent", "miss_old"],
-            "status": ["matched", "matched", "no_match", "no_match"],
-            "fetched_at": pd.to_datetime(
-                [now - timedelta(days=d) for d in (10, 100, 10, 40)], utc=True
-            ),
+            "artist": [r[0] for r in rows],
+            "status": [r[1] for r in rows],
+            "fetched_at": pd.to_datetime([now - timedelta(days=r[2]) for r in rows], utc=True),
+            "spotify_artist_id": [r[3] for r in rows],
+            "spotify_name": [r[0] for r in rows],
+            "match_method": ["track_search" if r[3] else None for r in rows],
+            "matched_track": [None for _ in rows],
         }
     )
+
+
+def test_plan_orders_new_then_retries_then_refreshes():
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    known = _known(
+        now,
+        [
+            ("fresh", "matched", 10, "f"),
+            ("stale", "matched", 120, "s"),
+            ("miss_recent", "no_match", 10, None),
+            ("miss_old", "no_match", 40, None),
+        ],
+    )
     names = ["fresh", "stale", "miss_recent", "miss_old", "new"]
-    assert sp.due(names, known, now) == ["stale", "miss_old", "new"]
+    plan = sp.plan_lookups(names, known, now)
+    assert [(d.name, d.kind) for d in plan] == [
+        ("new", sp.NEW),
+        ("miss_old", sp.RETRY),
+        ("stale", sp.REFRESH),
+    ]
+    assert plan[2].previous.spotify_artist_id == "s"
+    assert sp.due(names, known, now) == ["new", "miss_old", "stale"]
+
+
+def test_spread_is_fixed_per_artist_and_within_bounds():
+    offsets = [sp._spread_days(f"artist {i}", 90) for i in range(500)]
+    assert all(-15 <= o <= 15 for o in offsets)
+    assert min(offsets) < -10 and max(offsets) > 10  # actually spread out
+    assert sp._spread_days("Skream", 90) == sp._spread_days("Skream", 90)
+
+
+def test_spread_staggers_one_days_answers():
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    names = [f"artist {i}" for i in range(300)]
+    known = _known(now, [(n, "matched", 85, n) for n in names])
+    share = len(sp.plan_lookups(names, known, now)) / len(names)
+    assert 0.2 < share < 0.5  # 85 days old: due only where the offset is below -5 days
+
+
+def test_matched_without_an_id_is_searched_again():
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    known = _known(now, [("odd", "matched", 120, None)])
+    assert [d.kind for d in sp.plan_lookups(["odd"], known, now)] == [sp.RETRY]
 
 
 # --- Run ------------------------------------------------------------------------------------
@@ -358,3 +401,31 @@ def test_run_stops_starting_parts_after_the_time_budget(tmp_path, monkeypatch):
         clock=lambda: next(ticks),
     )
     assert m["written"] == 2 and "time budget" in m["stopped"]
+
+
+def test_refresh_reuses_the_id_without_searching(tmp_path):
+    storage = LocalStorage(tmp_path)
+    old = sp.ArtistLookup("Skream", "matched", "track_search", "s1", "Skream", "Midnight")
+    old.fetched_at = "2026-01-01T00:00:00+00:00"
+    sp._write_part(storage, "R0", 1, client(lambda p, q: None), [old])
+    c = client(_route)
+    m = sp.run(c, storage, {"Skream": ["Midnight Request Line"]}, silver_run_id="S", run_id="R1")
+    assert [p for p, _ in c.session.gets] == ["/artists"]
+    assert m["counts"][sp.REFRESH] == 1
+    view = sp.load_artist_lookups(storage).set_index("artist")
+    assert view.loc["Skream", "match_method"] == "track_search"
+    assert list(view.loc["Skream", "genres"]) == ["dubstep"]
+
+
+def test_refresh_searches_again_when_spotify_drops_the_id(tmp_path):
+    storage = LocalStorage(tmp_path)
+    old = sp.ArtistLookup("Skream", "matched", "track_search", "gone", "Skream")
+    old.fetched_at = "2026-01-01T00:00:00+00:00"
+    sp._write_part(storage, "R0", 1, client(lambda p, q: None), [old])
+    c = client(_route)  # /artists answers only for s1
+    sp.run(c, storage, {"Skream": ["Midnight Request Line"]}, silver_run_id="S", run_id="R1")
+    assert [p for p, _ in c.session.gets] == ["/artists", "/search", "/artists"]
+    assert (
+        sp.load_artist_lookups(storage).set_index("artist").loc["Skream", "spotify_artist_id"]
+        == "s1"
+    )
