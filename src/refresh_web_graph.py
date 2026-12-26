@@ -27,6 +27,7 @@ from src import export_web_graph, publish_graph
 from src.clean_br_data import clean_data, load_no_split_names
 from src.silver import write_silver_run
 from src.silver_quality import QualityError, format_failures
+from src.silver_sets import write_sets_run
 from src.utils.data_loading import (
     PATHS,
     load_bronze_sources,
@@ -68,6 +69,27 @@ def clean_step(raw_source: str, s3_bucket: str | None = None) -> bool:
     print(f"[clean] silver run={run.run_id} ({'written' if written else 'unchanged, reused'})")
     if warnings := format_failures(run.manifest.get("quality", {}).get("checks", [])):
         print(f"[clean] quality warnings:\n{warnings}")
+    if raw_source == BRONZE:  # the legacy CSV has no set details
+        return sets_step(df, inputs, s3_bucket)
+    return True
+
+
+def sets_step(tracks, inputs, s3_bucket: str | None = None) -> bool:
+    """Bronze sets -> silver ``sets_table`` for the track rows just written (title, event,
+    YouTube link per set: the web map's artist panel). False if a critical check failed."""
+    storage = None
+    if s3_bucket:
+        from src.storage import S3Storage
+
+        storage = S3Storage(s3_bucket)
+    try:
+        run, written = write_sets_run(tracks, inputs, storage=storage)
+    except QualityError as err:
+        print(f"STOP (sets table): {err}\n{format_failures(err.results)}", file=sys.stderr)
+        return False
+    print(f"[clean] sets run={run.run_id} ({'written' if written else 'unchanged, reused'})")
+    if warnings := format_failures(run.manifest.get("quality", {}).get("checks", [])):
+        print(f"[clean] sets quality warnings:\n{warnings}")
     return True
 
 

@@ -38,3 +38,15 @@ body {
   color: var(--color-fg);
   font-family: var(--font-sans);
 }
+
+/* iOS Safari zooms the whole page into any text field under 16px when it is focused, and stays
+   zoomed. On touch and narrow screens every field is 16px, so the page never changes size.
+   Unlayered on purpose: it must beat Tailwind's text-sm, which lives in a cascade layer. Pinch
+   zoom is left alone (WCAG 1.4.4). */
+@media (pointer: coarse), (width < 40rem) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}

@@ -1,6 +1,8 @@
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { SetsSource } from '../datasource/setsSource';
 import type { BrGraph } from '../graph/buildGraph';
 import { neighbourGroups, type NeighbourGroup } from '../graph/neighbours';
+import { ArtistSets } from './ArtistSets';
 
 const COLLAPSED_COUNT = 25;
 
@@ -18,6 +20,8 @@ type Props = {
   onClose: () => void;
   /** Open a link's songs; null when that feature is off. */
   onOpenEdge: ((edge: string) => void) | null;
+  /** The artist's sets, listed first; null when this graph has no sets file. */
+  sets?: SetsSource | null;
 };
 
 /**
@@ -33,6 +37,7 @@ export function DetailsPanel({
   onSelect,
   onClose,
   onOpenEdge,
+  sets = null,
   children,
 }: Props) {
   const node = graph.getNodeAttributes(nodeId);
@@ -81,6 +86,7 @@ export function DetailsPanel({
       </div>
       {children}
       <div className="flex-1 space-y-5 overflow-y-auto p-4">
+        {sets !== null && <ArtistSets source={sets} nodeId={nodeId} />}
         {groups.map((group) => (
           <RelationList
             key={group.relation}

@@ -74,7 +74,9 @@ export function SearchBox({
   const showList = open && (results.length > 0 || query !== '');
 
   return (
-    <div className="relative">
+    // z-20 makes the whole box (input and results) one layer above the buttons beneath it, which
+    // use backdrop-blur: WebKit paints those over a plain sibling's z-index, so be explicit.
+    <div className="relative z-20">
       <label htmlFor={`${listId}-input`} className="sr-only">
         {label}
       </label>
@@ -107,7 +109,7 @@ export function SearchBox({
         role="listbox"
         aria-label="Artists"
         hidden={!showList}
-        className="absolute inset-x-0 top-full mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface py-1 shadow-xl"
+        className="absolute inset-x-0 top-full z-20 mt-1 max-h-80 transform-gpu overflow-y-auto rounded-lg border border-border bg-surface py-1 shadow-xl"
       >
         {results.length === 0 && (
           <li role="presentation" className="px-3 py-2 text-sm text-muted">

@@ -1,0 +1,52 @@
+{
+  "appearsIn": {
+    "Ben UFO": [
+      0
+    ],
+    "Joy Orbison": [
+      0,
+      2
+    ],
+    "Mala": [
+      1
+    ]
+  },
+  "played": {
+    "Ben UFO": [
+      2
+    ],
+    "Benga": [
+      0
+    ],
+    "Joy Orbison": [
+      1
+    ],
+    "Skream": [
+      0
+    ]
+  },
+  "schemaVersion": 1,
+  "sets": [
+    {
+      "date": "2021-05-01",
+      "id": "s2",
+      "title": "Skream & Benga",
+      "url": "https://www.1001tracklists.com/tracklist/s2/x.html"
+    },
+    {
+      "date": "2020-01-01",
+      "id": "s3",
+      "title": "Joy Orbison",
+      "url": "https://www.1001tracklists.com/tracklist/s3/x.html"
+    },
+    {
+      "date": "2019-03-02",
+      "duration": 3486,
+      "event": "London",
+      "id": "s1",
+      "title": "Ben UFO @ Boiler Room London 2019-03-02",
+      "url": "https://www.1001tracklists.com/tracklist/s1/x.html",
+      "youtube": "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+    }
+  ]
+}

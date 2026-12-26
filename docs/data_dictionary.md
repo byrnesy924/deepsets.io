@@ -84,6 +84,40 @@ In the pre-fix file, `DJ1` was populated exactly where `DJ` contained ` & `, bec
 
 ---
 
+## Table: `sets_table` (silver, one row per set)
+
+`silver/sets_table/run=<runId>/data.parquet`, written right after the track table from the
+same bronze current view, by the build-silver workflow (`src.refresh_web_graph --raw-source
+bronze --write-silver`) and by `src.main --raw-source bronze` (`write_sets_run` in
+`src/silver_sets.py`). It holds exactly the sets of that track table. Join to the track rows on
+`set_id`, or on `DJ` + `Date` (`date` here). Read by the web exporter for the artist panel's
+sets (`src/web_sets.py`).
+
+| Column | Type | Description |
+|---|---|---|
+| `set_id` | string | `<site>:<site_set_id>`, e.g. `1001tracklists:2kpdbl51`. Unique. |
+| `site` | string | `1001tracklists` |
+| `platform` | string | The platform the set was read from, e.g. `BoilerRoom` (every set today). |
+| `platforms` | string | Every platform listing the set, `\|`-joined (as in the track table). |
+| `set_url` | string | The set's tracklist page on 1001tracklists. |
+| `short_url` | string, null | The site's short link, `https://1001.tl/<id>`. |
+| `DJ` | string | The set's DJ, exactly the track table's `DJ` (cleaned; `A & B` for a joint set). Search and join on it. |
+| `DJ0`, `DJ1`, ... | string, null | The split DJ names, exactly the track table's (the graph's node ids). As many columns as the track table has. |
+| `dj_raw` | string, null | The DJ part of the page's title, as shown. |
+| `title` | string, null | The page's title, e.g. `WORSHIP @ Boiler Room, Hungary 2026-11-19`. |
+| `date` | string, null | `YYYY-MM-DD`. |
+| `event` | string, null | The title after "@ Boiler Room", usually city and country, as shown (94% filled). |
+| `duration_seconds` | Int64, null | Parsed from `duration_raw` (87% filled). |
+| `duration_raw` | string, null | As shown, e.g. `58 minutes 6 seconds`. |
+| `genres` | string | The page's genre tags, `\|`-joined (e.g. `House\|Techno`); `''` if none. |
+| `track_count` | int | Rows in the bronze tracklist. |
+| `youtube_id`, `youtube_url` | string, null | One YouTube recording: the first the page lists (88% of sets). |
+| `parser_version`, `fetched_at` | string, timestamp | Provenance of the bronze row. |
+
+Quality checks (`check_sets_quality`): critical on a missing column, a duplicate `set_id`, a
+missing `set_url`, `DJ` or `platform`, or more than half the sets gone vs. the previous run;
+warnings below 70% YouTube coverage or over 1% blank titles.
+
 ## Graph-modelling notes
 
 These are suggestions based on the data, not facts from a schema.

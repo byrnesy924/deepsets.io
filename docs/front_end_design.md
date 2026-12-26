@@ -67,6 +67,7 @@ version of it), and only the `GraphSource` implementation changes.
 | 6 | Chat UI (mocked) | Chat panel to contract part 6: streaming state machine, Markdown answers with clickable `node:`/`island:`/`path:` links, "Show on map" chips (the map moves only on click), thumbs up / down, debug tool panel; recorded mock streams | Done 2026-11-25 (mocked; see 6 below) |
 | 7 | Back-end integration | `ApiGraphSource`; chat against the real endpoint (built by the project owner to contract part 6.6) | |
 | 8 | Hosting and CI | Cloudflare Worker + R2 (planned as S3 + CloudFront; switched 2026-12-02), CSP/security headers, cache policy, CI gates (typecheck, lint, test, build, bundle budget, axe) | Done 2026-12-04: live at https://map.deepsets.io, deployed by CI on merge to `main` (see 8 below) |
+| 10 | Artist sets | An artist's sets first in the details panel: "Sets they have played" and "Sets they appear in", each with date, title, event, duration, YouTube and 1001tracklists links | Built 2026-12-26 (contract part 5, "Artist sets") |
 | 9 | Edge songs | Click an edge to see the plays behind it (date, DJ, artist – track); hover highlight on edges; per-step song lists in the path section | Built 2026-12-08; plays API added the same day, live after the next deploy and publish (see 9 below) |
 
 Stages 2–4 depend only on the contract, so they can go ahead while the back end is still
@@ -227,7 +228,7 @@ following those connections, with mouse or keyboard alone. The contract does not
 | ↑/↓ then Enter (or click a result) | Selects the artist; the camera centres on it; focus moves to the details panel heading. |
 | Click a node | Selects it. Clicking empty canvas clears the selection. |
 | Selection active | The artist and its neighbours stay coloured; everything else dims and loses its label; only the edges touching the artist are drawn, with arrowheads on directed ones. Neighbour labels are forced on when there are ≤ 40 of them. |
-| Details panel | Name, community (with swatch, "Community 3 of 70 · 412 artists"), number of connected artists, and neighbour lists grouped by relation: *Played*, *Played by*, *Remixed*, *Remixed by*, *Collaborated with*, *Back to back with*. Each list is sorted by weight, shows 25 entries with "Show all", and every name is a button that selects that artist. |
+| Details panel | Name, community (with swatch, "Community 3 of 70 · 412 artists"), number of connected artists, the artist's sets (stage 10), and neighbour lists grouped by relation: *Played*, *Played by*, *Remixed*, *Remixed by*, *Collaborated with*, *Back to back with*. Each list is sorted by weight, shows 25 entries with "Show all", and every name is a button that selects that artist. |
 | Escape | Closes the search list, then clears the query, then clears the selection. |
 | URL | `?node=<id>` stays in sync (`history.replaceState`, so Back isn't flooded). Opening a link selects that artist; an unknown id is dropped. |
 | Screen readers | An `aria-live` region announces "Selected X, N connected artists". The search box is an ARIA 1.2 combobox; it is the accessible, keyboard-operable list of nodes. |
@@ -673,6 +674,32 @@ artists are linked.
 - The graph payload carries `playsHash` (additive to v1): a changed title or date gives a new
   `graphVersion` even if no edge changes, and the front end offers songs only when it is present.
 
+**Artist sets (implemented 2026-12-26):** an artist's Boiler Room sets, listed first in the
+details panel: the sets they DJ'd ("Sets they have played") and the sets where one of their
+tracks or remixes was played ("Sets they appear in"), each with its tracklist and, when there
+is one, a YouTube recording.
+- One static file per graph build, `graph/v1/<graphVersion>.sets.json` (locally
+  `data/graph.v1.sets.json`): the graph's own URL with `.json` replaced by `.sets.json`. Served
+  by the Worker's `/graph/*` route like the graph, immutable. Fetched the first time an artist
+  is opened and shared by every artist after that (~0.25 MB gzip for ~1,400 sets).
+- Shape: `{ schemaVersion: 1, sets: [...], played: { <node id>: [i, ...] }, appearsIn: { <node id>: [i, ...] } }`.
+  `sets` is newest first and the lists are indices into it, so they are newest first too.
+  `appearsIn` leaves out sets the artist also DJ'd. Only graph nodes are listed.
+- Set: `{ id, date, title, url, event?, duration?, youtube? }`. `id` is the bronze `set_id`;
+  `date` is `YYYY-MM-DD` or `''`; `duration` is in seconds; `url` is the 1001tracklists
+  tracklist and `youtube` a `https://www.youtube.com/watch?v=<id>` link (one per set). The front
+  end renders only links of those two forms and rejects the file otherwise.
+- Built by the exporter (`src/web_sets.py`) from the cleaned track rows (`set_id` + `DJ*`,
+  `Artist*`, `RemixOrEdit*`, so names are exactly the node ids) and the silver
+  `sets_table` (title, event, duration, YouTube link; `src/silver_sets.py`). Without
+  that table a set still has its date, DJ (as the title) and tracklist link.
+- The publisher uploads it before moving `latest.json`, and retention deletes it with its graph.
+  The graph payload carries `setsHash` (additive to v1, like `playsHash`): the publisher refuses
+  a sets file from another export, a changed title or link gives a new `graphVersion`, and the
+  front end shows the sets section only when it is present.
+- Shared sample: `docs/contract/sets.v1.sample.json` (written by `tests/test_web_sets.py`, read
+  by `web/src/datasource/setsContract.test.ts`).
+
 `StaticFileSource` stays for v1. `ApiGraphSource` adds `loadOverview()`, `loadCommunity(key)`
 and `loadNeighbourhood(id, depth)` behind the same `GraphSource` seam.
 
@@ -863,3 +890,4 @@ Suggested tools for the model (the back end's choice): `search_nodes`, `get_neig
 | 2026-12-06 | Stage 9 (edge songs) planned. Plays are fetched per edge from the API, not shipped in the graph contract (user decision), so it waits for stage 7 and is built on a mock first. Edges hoverable/clickable when zoomed in (ratio < 0.2) or when drawn for a selection/path/island. Rows `Date · DJ · Artist – Track` grouped by set; path section is per step, collapsed, scrollable. Keyboard route is via the details panel, not the canvas. Contract additions: part 5 edge plays endpoints, part 6.1 `context.selectedEdge`. |
 | 2026-12-08 | Stage 9 built on a mock source; switched off in the `published` build until `VITE_PLAYS_URL` is set, so no sample songs reach visitors. An open link draws above a path (changed from the plan). |
 | 2026-11-23 | Graph versioning proposed: precomputed offline, never per visit; one `graphVersion` (`<generatedAt>-<sha8>`) shared by file name, `latest.json`, layout state, chat and UI; S3 + CloudFront storage (details in `docs/backend_deisgn.md`, Architecture). Front end to follow `latest.json` in production. |
+| 2026-12-26 | Stage 10 (artist sets) built. One static sets file per graph build next to the graph (`graph/v1/<graphVersion>.sets.json`, ~0.25 MB gzip), fetched on the first artist opened and shared after that, rather than an API or extra fields on every node. Both lists for every artist (as DJ, and sets where their tracks were played, minus their own); 5 rows then "Show all"; one YouTube link per set, no thumbnails. Links rendered only if they are 1001tracklists or YouTube URLs. Details come from the new silver `sets_table` (with the track table's `DJ` names, for search and joins). |

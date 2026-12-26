@@ -130,3 +130,39 @@ def test_silver_only_needs_something_to_clean(calls):
     with pytest.raises(SystemExit):
         refresh.main(["--silver-only", "--skip-clean"])
     assert log == []
+
+
+def test_bronze_clean_step_also_writes_the_sets_table(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        refresh, "load_clean_input", lambda src, bucket: ("raw", "parsed", ["bronze manifest"])
+    )
+    monkeypatch.setattr(refresh, "clean_data", lambda raw, **kw: "tracks")
+    run = type("Run", (), {"run_id": "r", "manifest": {}})()
+    monkeypatch.setattr(refresh, "write_silver_run", lambda df, inputs: (run, True))
+
+    def fake_sets(tracks, inputs, storage=None):
+        calls.append((tracks, inputs, type(storage).__name__))
+        return run, True
+
+    monkeypatch.setattr(refresh, "write_sets_run", fake_sets)
+    assert refresh.clean_step("bronze", "some-bucket")
+    assert calls == [("tracks", ["bronze manifest"], "S3Storage")]
+    calls.clear()
+    assert refresh.clean_step("legacy.csv")
+    assert calls == []  # the legacy CSV has no set details
+
+
+def test_a_bad_sets_table_stops_the_run(monkeypatch):
+    from src.silver_quality import QualityError, _result
+
+    monkeypatch.setattr(refresh, "load_clean_input", lambda src, bucket: ("raw", None, []))
+    monkeypatch.setattr(refresh, "clean_data", lambda raw, **kw: "tracks")
+    run = type("Run", (), {"run_id": "r", "manifest": {}})()
+    monkeypatch.setattr(refresh, "write_silver_run", lambda df, inputs: (run, True))
+
+    def failing(*a, **kw):
+        raise QualityError([_result("dj_not_null", "critical", False, 3, 0)])
+
+    monkeypatch.setattr(refresh, "write_sets_run", failing)
+    assert refresh.clean_step("bronze") is False

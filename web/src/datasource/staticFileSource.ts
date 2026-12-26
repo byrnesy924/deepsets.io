@@ -45,13 +45,17 @@ export function createStaticFileSource(
 
   return {
     async load(signal): Promise<GraphPayload> {
+      const base = new URL(url, globalThis.location?.href ?? 'http://localhost/');
       const json = await fetchJson(url, signal);
-      if (!isPointerLike(json)) return parseGraphPayload(json);
+      if (!isPointerLike(json)) return { ...parseGraphPayload(json), sourceUrl: base.href };
 
       const pointer = parsePointer(json);
       // Relative to the pointer, not the page (fetch alone would resolve against the page).
-      const base = new URL(url, globalThis.location?.href ?? 'http://localhost/');
-      const payload = parseGraphPayload(await fetchJson(new URL(pointer.url, base).href, signal));
+      const graphUrl = new URL(pointer.url, base).href;
+      const payload = {
+        ...parseGraphPayload(await fetchJson(graphUrl, signal)),
+        sourceUrl: graphUrl,
+      };
       if (payload.graphVersion !== pointer.graphVersion) {
         throw new GraphLoadError(
           'schema',

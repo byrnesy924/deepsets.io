@@ -22,8 +22,8 @@ type Props = {
 };
 
 const STARTERS = [
-  'Who is Ben UFO linked to?',
-  'How is Ben UFO connected to Björk?',
+  'Who is the biggest name in Hard Techno?',
+  'Who is DJ Heartstring connected to?',
   "Tell me about Skream's island",
 ];
 

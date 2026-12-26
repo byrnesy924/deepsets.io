@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const src = resolve(here, '../../data/processed/web/graph.v1.json');
 const dest = resolve(here, '../public/data/graph.v1.json');
+// The artist sets (src/web_sets.py), when the export wrote them; next to the graph, as published.
+const setsSrc = resolve(here, '../../data/processed/web/graph.v1.sets.json');
+const setsDest = resolve(here, '../public/data/graph.v1.sets.json');
 const publishedSrc = resolve(here, '../../data/processed/publish/public/graph');
 const publishedDest = resolve(here, '../public/graph');
 
@@ -21,6 +24,14 @@ if (!existsSync(src)) {
 mkdirSync(dirname(dest), { recursive: true });
 copyFileSync(src, dest);
 console.log(`Copied graph (${(statSync(dest).size / 1e6).toFixed(2)} MB) -> ${dest}`);
+if (existsSync(setsSrc)) {
+  copyFileSync(setsSrc, setsDest);
+  console.log(
+    `Copied artist sets (${(statSync(setsDest).size / 1e6).toFixed(2)} MB) -> ${setsDest}`,
+  );
+} else {
+  rmSync(setsDest, { force: true }); // never pair a graph with another export's sets
+}
 
 if (existsSync(publishedSrc)) {
   rmSync(publishedDest, { recursive: true, force: true }); // drop versions retention deleted

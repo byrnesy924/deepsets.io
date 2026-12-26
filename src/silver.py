@@ -3,8 +3,11 @@
 Layout (docs/backend_deisgn.md, "Data layers" and "Storage"), under ``data/processed/`` locally
 and ``s3://<private-bucket>/`` later (uploaded with ``aws s3 sync``; run folders never change):
 
-    silver/cleaned_boiler_room_data/run=<runId>/data.parquet
-    silver/cleaned_boiler_room_data/run=<runId>/_manifest.json   written last: the commit marker
+    silver/<table>/run=<runId>/data.parquet
+    silver/<table>/run=<runId>/_manifest.json   written last: the commit marker
+
+Tables: ``cleaned_boiler_room_data`` (one row per track played; the default) and
+``sets_table`` (one row per set, ``src/silver_sets.py``).
 
 A run without ``_manifest.json`` is incomplete (the writer crashed) and is ignored by readers.
 Re-cleaning identical data does not create a new run: the latest run is reused.
@@ -13,6 +16,7 @@ Re-cleaning identical data does not create a new run: the latest run is reused.
 import hashlib
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -135,29 +139,29 @@ def git_revision() -> dict:
     return {"gitCommit": commit, "gitDirty": bool(dirty)}
 
 
-def table_dir(root: Path = DEFAULT_ROOT) -> Path:
-    return root / "silver" / TABLE
+def table_dir(root: Path = DEFAULT_ROOT, table: str = TABLE) -> Path:
+    return root / "silver" / table
 
 
-def list_silver_runs(root: Path = DEFAULT_ROOT) -> list[SilverRun]:
+def list_silver_runs(root: Path = DEFAULT_ROOT, table: str = TABLE) -> list[SilverRun]:
     """Committed runs (those with a manifest), oldest first."""
     runs = []
-    for manifest_path in sorted(table_dir(root).glob(f"run=*/{MANIFEST_FILE}")):
+    for manifest_path in sorted(table_dir(root, table).glob(f"run=*/{MANIFEST_FILE}")):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         runs.append(SilverRun(manifest["runId"], manifest_path.parent, manifest))
     return runs
 
 
-def latest_silver_run(root: Path = DEFAULT_ROOT) -> SilverRun | None:
-    runs = list_silver_runs(root)
+def latest_silver_run(root: Path = DEFAULT_ROOT, table: str = TABLE) -> SilverRun | None:
+    runs = list_silver_runs(root, table)
     return runs[-1] if runs else None
 
 
-def get_silver_run(run_id: str, root: Path = DEFAULT_ROOT) -> SilverRun:
-    for run in list_silver_runs(root):
+def get_silver_run(run_id: str, root: Path = DEFAULT_ROOT, table: str = TABLE) -> SilverRun:
+    for run in list_silver_runs(root, table):
         if run.run_id == run_id:
             return run
-    raise FileNotFoundError(f"No committed silver run {run_id} under {table_dir(root)}")
+    raise FileNotFoundError(f"No committed silver run {run_id} under {table_dir(root, table)}")
 
 
 def write_silver_run(
@@ -165,25 +169,29 @@ def write_silver_run(
     inputs: list[str | Path],
     root: Path = DEFAULT_ROOT,
     now: datetime | None = None,
+    *,
+    table: str = TABLE,
+    quality_check: Callable[[pd.DataFrame, int | None], list[dict]] = check_quality,
 ) -> tuple[SilverRun, bool]:
-    """Write ``df`` as a new silver run, unless its contents equal the latest run's.
+    """Write ``df`` as a new run of silver ``table``, unless its contents equal the latest run's.
 
-    Data-quality checks (``src/silver_quality.py``) run first: a critical failure raises
-    ``QualityError`` and writes nothing; all results go into the manifest's ``quality`` block.
+    Data-quality checks (``quality_check``; the track table's are in ``src/silver_quality.py``)
+    run first: a critical failure raises ``QualityError`` and writes nothing; all results go
+    into the manifest's ``quality`` block.
 
     Returns ``(run, written)``; ``written`` is False when the latest run was reused.
     """
     sha = content_sha256(df)
-    latest = latest_silver_run(root)
+    latest = latest_silver_run(root, table)
     if latest is not None and latest.manifest.get("contentSha256") == sha:
         return latest, False  # identical data: already checked when that run was written
 
-    quality = check_quality(df, previous_rows=latest.manifest["rows"] if latest else None)
+    quality = quality_check(df, latest.manifest["rows"] if latest else None)
     if has_critical_failure(quality):
         raise QualityError(quality)
 
     run_id = make_run_id(now)
-    run_dir = table_dir(root) / f"run={run_id}"
+    run_dir = table_dir(root, table) / f"run={run_id}"
     if (run_dir / MANIFEST_FILE).exists():
         raise FileExistsError(f"Silver run {run_id} already exists (two runs in one second?)")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -191,7 +199,7 @@ def write_silver_run(
     df.to_parquet(run_dir / DATA_FILE, index=False)
     manifest = {
         "runId": run_id,
-        "table": TABLE,
+        "table": table,
         "rows": len(df),
         "columns": [str(c) for c in df.columns],
         "contentSha256": sha,

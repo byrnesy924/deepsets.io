@@ -20,6 +20,7 @@ from src.network_analytics import assign_communities, create_edglist, register_g
 from src.scrapers.track_parser import parse_bronze_set_lists
 from src.silver import write_silver_run
 from src.silver_quality import format_failures
+from src.silver_sets import write_sets_run
 from src.utils.data_loading import PATHS, load_bronze_set_lists, load_raw_tracklists
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,14 @@ if __name__ == "__main__":
     print(f"Silver run={silver_run.run_id} ({'written' if written else 'unchanged, reused'})")
     if warnings := format_failures(silver_run.manifest.get("quality", {}).get("checks", [])):
         print(f"Silver quality warnings:\n{warnings}")
+    if str(args.raw_source) == "bronze":
+        # One row per set (title, event, YouTube link...) for the web map's artist panel.
+        sets_run, written = write_sets_run(df, inputs, storage=storage)
+        print(
+            f"Silver sets run={sets_run.run_id} ({'written' if written else 'unchanged, reused'})"
+        )
+        if warnings := format_failures(sets_run.manifest.get("quality", {}).get("checks", [])):
+            print(f"Silver sets quality warnings:\n{warnings}")
 
     # number of missing genres - whether it is worth getting these from the beatport API
     print(df.isnull().sum())

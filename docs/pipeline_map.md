@@ -107,7 +107,8 @@ uv run python -m src.main --raw-source bronze --s3 <bucket> --write-silver  # th
 uv run python -m src.refresh_web_graph --raw-source bronze --s3 <bucket> --write-silver  # same silver (no Graphistry), then export + local publish
 ```
 **On GitHub:** Actions → **build-silver** → Run workflow (on `main`). It runs the check, writes the
-silver run, and uploads it to the private bucket (data first, manifest last); then run
+silver runs (the track table, then `sets_table`; the job fails if either is missing), and uploads
+them to the private bucket (data first, manifest last); then run
 **publish-graph**. Role: `boiler-room-silver-builder` (`infra/pipeline/github_silver_builder.tf`).
 Until the backfill reaches the legacy CSV's size, the check fails `row_count_drop` on purpose.
 
@@ -496,6 +497,8 @@ mindmap
       write_silver_run
         run=runId/data.parquet
         run=runId/_manifest.json last
+      write_sets_run, from bronze only
+        sets_table: one row per set, DJ, platform, YouTube
       Legacy side outputs
         cleaned_boiler_room_data.parquet
         FuzzyMatching.csv, preprocessed_br_data.csv
@@ -509,12 +512,13 @@ mindmap
       edges, Leiden communities, island layout
       Writes
         graph.v1.json with graphVersion
+        graph.v1.sets.json, artist sets
         graph.v1.manifest.json
         layout_state.json
     5 Publish
       publish_graph publish
       invariant checks, skip if unchanged
-      public graph/v1/gv.json, then latest.json
+      public graph/v1/gv.json and gv.sets.json, then latest.json
       private web-state/gv
       rollback, retention
     6 Front end
@@ -640,6 +644,11 @@ per station `Plan` → loop `Wait 10 s` → `Fetch` → `Commit`) → three Lamb
     `runId`, `table`, `rows`, `columns`, `contentSha256` (data meaning), `dataSha256` (file
     bytes), `inputs` (raw file path relative to the repo, size, SHA-256), `gitCommit`,
     `gitDirty` (uncommitted changes under `src/`).
+  - With `--raw-source bronze` (`src.main`, or `src.refresh_web_graph` in the build-silver
+    workflow, which uploads it with the track table), also
+    `data/processed/silver/sets_table/run=<runId>/`: one row per set of the track table
+    (`DJ`, `platform`, title, event, duration, one YouTube link; `src/silver_sets.py`).
+    The exporter turns it into the artist sets file (`graph.v1.sets.json`, `src/web_sets.py`).
   - If the cleaned data equals the latest run's (`contentSha256`), nothing is written and the
     latest run is reused.
 - **Also writes (legacy, kept for the other scripts; not on the web path):**
@@ -687,13 +696,18 @@ not whatever happens to be on the machine running it (a CI runner starts empty).
   4. Layout: `StableCommunityLayout` (`src/web_layout.py`): islands keep their places;
      positions scaled to [-1000, 1000]; node sizes from weighted degree.
   5. Payload: contract v1 with `graphVersion = <compact UTC time>-<sha8>`
-     (`content_hash`, `graph_version`).
+     (`content_hash`, `graph_version`), including `playsHash` and `setsHash`.
+  6. Artist sets (`src/web_sets.py`): each node's sets as DJ (`played`) and as a played artist
+     or remixer (`appearsIn`), with details from the latest silver `sets_table` run if any.
 - **Writes:**
   - `data/processed/web/graph.v1.json`: compact JSON, about 2.8 MB (0.45 MB gzip).
   - `data/processed/web/layout_state.json`: overwritten with the new state (island keys,
     positions) for the next warm start. **The one file that can't be rebuilt.**
+  - `data/processed/web/graph.v1.sets.json`: the artist sets (contract part 5, "Artist sets"),
+    about 0.25 MB gzip; removed when the input has no `set_id` (legacy CSV).
+  - `data/processed/web/plays/<shard>.json`: the edge plays (contract part 5, "Edge plays").
   - `data/processed/web/graph.v1.manifest.json` (step 1.4): `graphVersion`, `schemaVersion`,
-    silver `runId`, flags used, node/edge counts, the stability line, `gitCommit`.
+    silver `runId` and `setsRunId`, flags used, node/edge counts, the stability line, `gitCommit`.
 - **Prints:** the stability line, e.g. "69/69 islands kept; 6785/6785 core nodes unmoved".
 - **Checks:** none at run time; correctness comes from unit tests and the golden file
   (`tests/test_export_web_graph.py`).
@@ -714,13 +728,16 @@ pointless republish.
   2. **Skip if unchanged:** if `latest.json` exists and its `sha8` equals ours, stop.
   3. **Upload the graph** to public `graph/v1/<graphVersion>.json`
      (`Cache-Control: public, max-age=31536000, immutable`); read it back; compare SHA-256.
+     Then the edge plays (`plays/v1/<graphVersion>/<shard>.json`) and the artist sets
+     (`graph/v1/<graphVersion>.sets.json`), same cache policy.
   4. **Upload the state** to private `web-state/<graphVersion>/layout_state.json` and
      `manifest.json` (the stage 4 manifest plus the file's `sha256`, `publishedAt` and
      `previousGraphVersion`).
   5. **Move the pointer:** public `graph/v1/latest.json` =
      `{"graphVersion", "url": "<graphVersion>.json", "sha256"}` (`max-age=60`), then
      invalidate `/graph/v1/latest.json` in CloudFront. `url` is relative to the pointer.
-  6. **Retention:** delete graph files beyond the newest 10, never the one `latest.json` names.
+  6. **Retention:** delete graph files beyond the newest 10 (with their plays and sets files),
+     never the one `latest.json` names.
 - **Writes locally** (the "fake buckets"):
   `data/processed/publish/public/graph/v1/<graphVersion>.json`, `.../graph/v1/latest.json`,
   `data/processed/publish/private/web-state/<graphVersion>/layout_state.json`, `.../manifest.json`.
@@ -728,15 +745,17 @@ pointless republish.
 - **Other commands:** `rollback <graphVersion>` (rewrite the pointer to an older file that
   still exists and has a stored layout state), `status` (what is live, what is kept).
 - **Before step 1 can run:** the manifest's `graphVersion` must equal the graph's (the three
-  files come from one export), and the layout state must be valid JSON.
+  files come from one export), the plays and sets files must match the graph's `playsHash` and
+  `setsHash`, and the layout state must be valid JSON.
 
 ## Stage 6: the front end (exists; follows the pointer since step 1.6)
 **Purpose:** download a finished file and draw it. No edges, communities or positions are
 computed in the browser.
 
 - **Today:** `cd web; npm run data:sync` (`web/scripts/sync-data.mjs`) copies
-  `data/processed/web/graph.v1.json` to `web/public/data/graph.v1.json`; Vite serves it at
-  `/data/graph.v1.json` (`VITE_GRAPH_URL`).
+  `data/processed/web/graph.v1.json` to `web/public/data/graph.v1.json`, and the artist sets
+  next to it as `graph.v1.sets.json` when the export wrote them; Vite serves them at
+  `/data/graph.v1.json` (`VITE_GRAPH_URL`) and `/data/graph.v1.sets.json`.
 - **Following the pointer (step 1.6):** `StaticFileSource`
   (`web/src/datasource/staticFileSource.ts`) fetches the configured URL; if the JSON is a
   pointer (`url`, no `nodes`; `parsePointer` in `contract.ts`) it resolves `url` against the
@@ -746,7 +765,9 @@ computed in the browser.
   `web/public/graph/` (gitignored); `npm run dev -- --mode published` then loads
   `/graph/v1/latest.json` (`web/src/config.ts`), exactly as production will.
 - **Then:** `buildGraph` → Sigma.js renders; search, islands, filters and paths run on the
-  loaded graph.
+  loaded graph. Opening an artist fetches the sets file next to the graph once (only when the
+  graph has `setsHash`; `web/src/datasource/setsSource.ts`) and lists their sets first in the
+  details panel.
 - **In production (Phase 2):** `npm run build -- --mode published` (or `VITE_GRAPH_URL` set at
   build time) → `web/dist/` → `aws s3 sync` to the site bucket; CloudFront serves the site at
   `/*` and the graph at `/graph/v1/*`. A plain `npm run build` would still load
@@ -777,6 +798,8 @@ computed in the browser.
 | Before bronze → silver | Clean + silver checks + graph build, writing nothing | `src/check_bronze_clean.py` | Partial bronze replacing silver |
 | Clean | Manifest last; unchanged data reused | `src/silver.py` | Half-written or duplicate runs |
 | Clean | Silver data quality: row counts, nulls, formats, duplicates | `src/silver_quality.py` | Bad data reaching gold |
+| Clean (bronze) | Sets table quality: unique `set_id`; `set_url`, `DJ`, `platform` present; row drop; YouTube coverage | `src/silver_sets.py` | A bad sets table reaching the map (stops the run) |
 | Tests (`pytest`, `npm test`) | Golden file; unit tests | `tests/`, `web/src/**/*.test.ts` | Code drift between exporter and validator |
-| Publish | Invariants; skip if unchanged; read-back hash | `src/publish_graph.py` | A broken file going live; pointless republishes |
+| Publish | Invariants; skip if unchanged; read-back hash; plays and sets files match the graph | `src/publish_graph.py` | A broken file going live; pointless republishes; another export's sets |
 | Every page load | Full schema validation | `web/src/datasource/contract.ts` | Drawing a file it doesn't understand |
+| First artist opened | Sets file schema; only 1001tracklists / YouTube links | `web/src/datasource/setsContract.ts` | Rendering an unexpected link |

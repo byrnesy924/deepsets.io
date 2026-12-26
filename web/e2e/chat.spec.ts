@@ -56,8 +56,7 @@ test('ask, read a streamed answer, and follow its links to the map', async ({ pa
 
 test('a path link draws the given path; an island link picks the island', async ({ page }) => {
   await openChat(page);
-  // A follow-up from the starter list sends that text.
-  await page.getByRole('button', { name: 'How is Ben UFO connected to Björk?' }).click();
+  await ask(page, 'How is Ben UFO connected to Björk?');
   await log(page).getByRole('button', { name: 'Show the path, draw this path on the map' }).click();
 
   await expect(panelHeading(page)).toHaveText('Ben UFO');
