@@ -39,6 +39,7 @@ from src.chat.limits import (
     OffTopicStrikes,
     client_key,
 )
+from src.chat.llm import get_client
 from src.chat.request import RequestError, parse_turn
 from src.chat.sets import SetListsLoader
 from src.chat.telemetry import TurnSummary, print_turn
@@ -224,8 +225,12 @@ def create_default_app() -> FastAPI:
     """The app as deployed, configured by environment variables: CHAT_ORIGIN_SECRET or
     CHAT_ORIGIN_SECRET_PARAM (one is required), CHAT_TABLE (unset: no limits, local development
     only), CHAT_GRAPH_BASE_URL, CHAT_SETS_BUCKET or CHAT_SETS_DIR, CHAT_CORE, and the limits
-    in src/chat/limits.py (CHAT_OFF_TOPIC_LOCKOUT is the off-topic lockout's toggle)."""
+    in src/chat/limits.py (CHAT_OFF_TOPIC_LOCKOUT is the off-topic lockout's toggle). The model's
+    key is ANTHROPIC_API_KEY (local) or ANTHROPIC_API_KEY_PARAM, an SSM SecureString (Lambda)."""
     logging.basicConfig(level=logging.INFO)
+    if os.environ.get("ANTHROPIC_API_KEY_PARAM"):
+        get_client()  # read the key now: a wrong name or denied read stops start-up, as for the
+        # origin secret, and shows in the logs, not as an error on the first visitor's question
     table = os.environ.get("CHAT_TABLE")
     if not table:
         log.warning("CHAT_TABLE not set: rate limits and the spend cap are OFF (local only)")

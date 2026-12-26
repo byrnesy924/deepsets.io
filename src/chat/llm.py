@@ -7,6 +7,7 @@ An agent is a config (values in agents.py) plus two ways of calling the model:
 Both turn API failures into ``events.CoreError``, which the harness reports as ``upstream``.
 """
 
+import os
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -32,14 +33,28 @@ _STOP: dict[str, events.StopReason] = {
 }
 
 
+def api_key_from_ssm() -> str | None:
+    """The key from the SSM SecureString named by ANTHROPIC_API_KEY_PARAM (Lambda), else None:
+    then the SDK reads ANTHROPIC_API_KEY itself (local). The value is never in Terraform or code."""
+    name = os.environ.get("ANTHROPIC_API_KEY_PARAM")
+    if not name or os.environ.get("ANTHROPIC_API_KEY"):
+        return None
+    import boto3  # only on Lambda (the runtime provides it)
+
+    response = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)
+    # Same defence as the origin secret: a BOM or whitespace never belongs in a key.
+    return response["Parameter"]["Value"].lstrip(chr(0xFEFF)).strip()
+
+
 @lru_cache(maxsize=1)
 def get_client() -> AsyncAnthropic:
     """The Anthropic client, built on first use (not at import) and reused after.
 
-    The key is ANTHROPIC_API_KEY: from .env locally (never committed).
+    The key is ANTHROPIC_API_KEY (from .env locally, never committed) or, on Lambda, the SSM
+    parameter ANTHROPIC_API_KEY_PARAM.
     """
     load_dotenv()
-    return AsyncAnthropic()
+    return AsyncAnthropic(api_key=api_key_from_ssm())
 
 
 @dataclass(frozen=True)
