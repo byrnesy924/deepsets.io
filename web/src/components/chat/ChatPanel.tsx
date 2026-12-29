@@ -97,7 +97,11 @@ export function ChatPanel({
         </h2>
         <div className="flex items-center gap-1">
           {state.turns.length > 0 && (
-            <button type="button" onClick={chat.clear} className={`${QUIET} px-1.5 text-xs`}>
+            <button
+              type="button"
+              onClick={chat.clear}
+              className={`${QUIET} px-1.5 text-xs pointer-coarse:-my-2 pointer-coarse:min-h-11`}
+            >
               New chat
             </button>
           )}
@@ -105,7 +109,7 @@ export function ChatPanel({
             type="button"
             onClick={onClose}
             aria-label="Close chat"
-            className={`${QUIET} p-1`}
+            className={`${QUIET} p-1 pointer-coarse:-my-2 pointer-coarse:p-3.5`}
           >
             <svg
               aria-hidden

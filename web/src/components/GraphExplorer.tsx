@@ -16,6 +16,7 @@ import { edgeRef } from '../graph/plays';
 import { createSearchIndex } from '../graph/search';
 import { PALETTES, type ThemeName, communityColour } from '../graph/style';
 import { readEdgeParam, readNodeParam, withViewParams } from '../state/url';
+import { isPhoneLayout, isTouchOrNarrow } from '../state/viewport';
 import type { MapActions } from './chat/ChatMarkdown';
 import { ChatPanel } from './chat/ChatPanel';
 import { DetailsPanel } from './DetailsPanel';
@@ -43,6 +44,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   const islands = useMemo(() => computeIslands(graph, 3), [graph]);
   const searchRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const chatButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -91,6 +93,8 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   const [givenPath, setGivenPath] = useState<string[] | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
 
+  // Something is in the right rail (on phones: the bottom sheet).
+  const sheetOpen = selectedId !== null || selectedEdge !== null || chatOpen;
   const filtersOn = isFilterActive(filter);
   const shown = useMemo(() => filteredNodes(graph, filter)?.size ?? null, [graph, filter]);
   const path = useMemo(() => {
@@ -128,8 +132,16 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   }, []);
   const close = useCallback(() => {
     select(null);
-    searchRef.current?.focus(); // don't strand keyboard focus on the removed panel
+    // Don't strand keyboard focus on the removed panel. Not on touch or narrow screens: focusing
+    // the search box there raises the keyboard and drops the artist list over the map.
+    if (!isTouchOrNarrow()) searchRef.current?.focus();
   }, [select]);
+  // Beside the artist panel (desktop) closing a link's songs steps back to that artist. A phone
+  // shows one sheet at a time, so closing the songs goes straight back to the map.
+  const closeEdge = useCallback(() => {
+    if (isPhoneLayout()) close();
+    else setSelectedEdge(null);
+  }, [close]);
   const pickIsland = useCallback(
     (community: number | null) => {
       select(null);
@@ -144,13 +156,13 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
     if (selectedId === null && island === null && selectedEdge === null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (selectedEdge !== null) setSelectedEdge(null);
+      if (selectedEdge !== null) closeEdge();
       else if (selectedId !== null) close();
       else setIsland(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedId, selectedEdge, island, close]);
+  }, [selectedId, selectedEdge, island, close, closeEdge]);
 
   const colourOf = useCallback(
     (id: string) => communityColour(graph.getNodeAttribute(id, 'community'), palette),
@@ -235,7 +247,10 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
   return (
     <div className="absolute inset-0">
       {/* First in tab order: search and explore tools, then zoom controls, legend, details. */}
-      <div className="absolute top-3 left-3 z-10 w-72 max-sm:right-3 max-sm:w-auto">
+      <div
+        ref={controlsRef}
+        className="absolute top-3 left-3 z-10 w-72 max-sm:right-3 max-sm:w-auto"
+      >
         <SearchBox index={index} colourOf={colourOf} onSelect={select} inputRef={searchRef} />
         <button
           ref={chatButtonRef}
@@ -259,6 +274,8 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
           {answering && <span className="ml-auto text-xs text-muted">Answering…</span>}
         </button>
         <ExploreTools
+          // The phone's bottom sheet leaves little map; the tools return when it closes.
+          className={sheetOpen ? 'max-sm:hidden' : ''}
           islandStatus={pickedIsland === null ? null : islandName(pickedIsland.topArtists, 1)}
           filtersOn={filtersOn}
           islands={
@@ -273,6 +290,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
         selectedId={selectedId}
         onSelect={select}
         panelRef={panelRef}
+        controlsRef={controlsRef}
         filter={filter}
         island={island}
         path={path}
@@ -283,7 +301,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
       <Legend graph={graph} palette={palette} />
       {/* Right rail: details and chat side by side. The graph centres selections in the space
           the whole rail leaves free. On phones it is a bottom sheet showing one panel. */}
-      {(selectedId !== null || selectedEdge !== null || chatOpen) && (
+      {sheetOpen && (
         <div
           ref={panelRef}
           className="absolute top-3 right-3 bottom-3 flex gap-3 max-sm:top-auto max-sm:left-3 max-sm:h-[55dvh]"
@@ -297,7 +315,7 @@ export default function GraphExplorer({ payload, theme, intro }: Props) {
               hasNode={(id) => graph.hasNode(id)}
               className={chatOpen ? 'max-sm:hidden' : 'max-sm:w-auto max-sm:flex-1'}
               onSelect={select}
-              onClose={() => setSelectedEdge(null)}
+              onClose={closeEdge}
             />
           )}
           {selectedEdge === null && selectedId !== null && (

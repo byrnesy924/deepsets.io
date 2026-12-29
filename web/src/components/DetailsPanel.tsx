@@ -77,7 +77,7 @@ export function DetailsPanel({
           type="button"
           onClick={onClose}
           aria-label="Close details"
-          className="-m-1 rounded p-1 text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+          className="-m-1 rounded p-1 text-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-accent pointer-coarse:-m-3.5 pointer-coarse:p-3.5"
         >
           <svg aria-hidden viewBox="0 0 16 16" className="size-4" fill="none" stroke="currentColor">
             <path d="M4 4l8 8M12 4l-8 8" strokeWidth="1.5" strokeLinecap="round" />
@@ -122,11 +122,11 @@ function RelationList({
       </h3>
       <ul className="space-y-0.5">
         {items.map((item) => (
-          <li key={item.id} className="flex items-baseline gap-1">
+          <li key={item.id} className="flex items-baseline gap-1 pointer-coarse:items-center">
             <button
               type="button"
               onClick={() => onSelect(item.id)}
-              className="flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded px-1.5 py-0.5 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent"
+              className="flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded px-1.5 py-0.5 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent pointer-coarse:py-3"
             >
               <span className="truncate">{item.label}</span>
               {item.weight > 1 && onOpenEdge === null && (
@@ -141,7 +141,7 @@ function RelationList({
                 type="button"
                 onClick={() => onOpenEdge(item.edge)}
                 aria-label={`${item.weight} ${item.weight === 1 ? 'song' : 'songs'}: ${group.label} ${item.label}`}
-                className="shrink-0 rounded px-1.5 text-xs text-muted tabular-nums hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+                className="shrink-0 rounded px-1.5 text-xs text-muted tabular-nums hover:bg-border hover:text-fg focus-visible:outline-2 focus-visible:outline-accent pointer-coarse:min-h-11 pointer-coarse:min-w-11"
               >
                 ♪ {item.weight}
               </button>
@@ -153,7 +153,7 @@ function RelationList({
         <button
           type="button"
           onClick={() => setExpanded(true)}
-          className="mt-1 px-1.5 text-xs text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+          className="mt-1 px-1.5 text-xs text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent pointer-coarse:py-3"
         >
           Show all {group.items.length}
         </button>

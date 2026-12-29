@@ -56,7 +56,7 @@ export default function App() {
             target="_blank"
             rel="noreferrer"
             title="Source code, licensed under AGPL-3.0"
-            className="text-xs text-muted underline underline-offset-2"
+            className="text-xs text-muted underline underline-offset-2 pointer-coarse:relative pointer-coarse:before:absolute pointer-coarse:before:-inset-x-1 pointer-coarse:before:-inset-y-3.5"
           >
             Source
           </a>
@@ -64,7 +64,7 @@ export default function App() {
             href="https://buymeacoffee.com/ben_byrnes"
             target="_blank"
             rel="noopener noreferrer"
-            className="rounded-md border-2 border-[#ffdd00] bg-bmc px-2.5 py-0.5 text-xs font-medium whitespace-nowrap text-black hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            className="rounded-md border-2 border-[#ffdd00] bg-bmc px-2.5 py-0.5 text-xs font-medium whitespace-nowrap text-black hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-coarse:relative pointer-coarse:before:absolute pointer-coarse:before:-inset-y-2 pointer-coarse:before:inset-x-0"
           >
             <span aria-hidden>☕ </span>Buy me a coffee
           </a>

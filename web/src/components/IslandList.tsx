@@ -28,7 +28,7 @@ export function IslandList({ graph, palette, island, onPick }: Props) {
         <button
           type="button"
           onClick={() => onPick(null)}
-          className="w-full rounded px-2 py-1 text-left text-xs text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+          className="w-full rounded px-2 py-1 text-left text-xs text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent pointer-coarse:py-3"
         >
           Show every island
         </button>
@@ -40,7 +40,7 @@ export function IslandList({ graph, palette, island, onPick }: Props) {
               type="button"
               aria-pressed={i.community === island}
               onClick={() => onPick(i.community === island ? null : i.community)}
-              className="flex w-full items-start gap-2 rounded px-2 py-1 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent aria-pressed:bg-border"
+              className="flex w-full items-start gap-2 rounded px-2 py-1 text-left text-sm hover:bg-border focus-visible:outline-2 focus-visible:outline-accent aria-pressed:bg-border pointer-coarse:py-2.5"
             >
               <span
                 aria-hidden

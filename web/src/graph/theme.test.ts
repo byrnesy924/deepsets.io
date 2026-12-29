@@ -55,4 +55,40 @@ describe('freeArea', () => {
     const sheet = { left: 12, top: 365, width: 366, height: 422 };
     expect(freeArea(phone, sheet)).toEqual({ left: 0, top: 0, width: 390, height: 303 });
   });
+
+  it('starts below the top controls above a bottom sheet', () => {
+    const phone = { left: 0, top: 50, width: 390, height: 700 };
+    const sheet = { left: 12, top: 365, width: 366, height: 422 };
+    // Search and tool buttons: bottom edge at 160 in the viewport, i.e. 110 inside the container.
+    const controls = { left: 12, top: 62, width: 366, height: 98 };
+    expect(freeArea(phone, sheet, 12, controls)).toEqual({
+      left: 0,
+      top: 122,
+      width: 390,
+      height: 181,
+    });
+  });
+
+  it('ignores the controls if they leave no room above the sheet', () => {
+    const phone = { left: 0, top: 50, width: 390, height: 700 };
+    const sheet = { left: 12, top: 365, width: 366, height: 422 };
+    const controls = { left: 12, top: 62, width: 366, height: 400 };
+    expect(freeArea(phone, sheet, 12, controls)).toEqual({
+      left: 0,
+      top: 0,
+      width: 390,
+      height: 303,
+    });
+  });
+
+  it('keeps the whole height beside a right-hand panel whatever the controls', () => {
+    const panel = { left: 868, top: 62, width: 320, height: 776 };
+    const controls = { left: 12, top: 62, width: 288, height: 98 };
+    expect(freeArea(container, panel, 12, controls)).toEqual({
+      left: 0,
+      top: 0,
+      width: 856,
+      height: 800,
+    });
+  });
 });
