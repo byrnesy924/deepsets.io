@@ -5,10 +5,17 @@
 #   bronze (AWS private bucket) ─► check ─► clean ─► new silver runs ─► AWS private bucket (silver/)
 #     silver/cleaned_boiler_room_data/  one row per track played (the graph's input)
 #     silver/sets_table/                one row per set: DJ, platform, title, YouTube link
+#   then genre enrichment (docs/enrichment_design.md; never blocks the silver upload):
+#     bronze/api/source=spotify/        Spotify artist lookups (new and stale artists, 25 min)
+#     bronze/api/source=discogs/        Discogs track lookups (new and stale tracks, 25 min)
+#     silver/cleaned_br_data_genres/    the track table + genre columns
+#     silver/sets_table_genres/         the sets table + genre columns
+#     silver/artist_table/              one row per artist, remixer and DJ, with genres
 #
 # Credentials: AWS through OIDC (no stored key; role boiler-room-silver-builder, defined in
-# infra/pipeline/github_silver_builder.tf). It reads bronze runs and silver and writes silver; it
-# can't delete anything. It exists only inside the `production` environment, which only `main`
+# infra/pipeline/github_silver_builder.tf). It reads bronze runs and silver and writes silver and
+# the Spotify / Discogs lookups; it can't delete anything. Secrets: SPOTIFY_CLIENT_ID,
+# SPOTIFY_CLIENT_SECRET, DISCOGS_USER_TOKEN. It exists only inside the `production` environment, which only `main`
 # may use.
 # Same bronze as the latest silver run -> "unchanged": the run is reused and nothing is uploaded.
 #
@@ -32,7 +39,7 @@ jobs:
     # Belt and braces: the environment's branch rule already blocks other branches.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75 # silver ~10 min + Spotify and Discogs side by side ~30 min + uploads
     environment:
       name: production
       url: https://map.deepsets.io
@@ -79,7 +86,60 @@ jobs:
           ls data/processed/silver/cleaned_boiler_room_data/run=*/_manifest.json \
             data/processed/silver/sets_table/run=*/_manifest.json > /dev/null
 
-      - name: Upload the new silver run (data first, manifest last)
+      - name: Download the enrichment lookups (bronze/api/source=spotify, source=discogs)
+        # Earlier answers decide who is looked up: only new names/tracks and stale answers.
+        run: |
+          for source in spotify discogs; do
+            aws s3 sync "s3://$BRA_PRIVATE_BUCKET/bronze/api/source=$source/" \
+              "data/raw/bronze/api/source=$source/" --only-show-errors
+          done
+
+      - name: Spotify artist genres + Discogs track styles (side by side, time-boxed)
+        # Enrichment is extra context, never a gate: a failure here must not stop the silver
+        # upload, so the genre tables below are built from whatever lookups exist.
+        # Two APIs, so they run at the same time; each starts no new part after 25 minutes,
+        # which keeps the job near the hour the AWS session lasts (re-login below). What is not
+        # reached is due on the next build.
+        continue-on-error: true
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          DISCOGS_USER_TOKEN: ${{ secrets.DISCOGS_USER_TOKEN }}
+        run: |
+          uv run --no-sync python -m src.enrichment.spotify --max-minutes 25 > spotify.log 2>&1 &
+          spotify=$!
+          uv run --no-sync python -m src.enrichment.discogs --max-minutes 25 > discogs.log 2>&1 &
+          discogs=$!
+          status=0
+          wait "$spotify" || status=1
+          wait "$discogs" || status=1
+          for source in spotify discogs; do
+            echo "::group::$source"; grep -v "^INFO .* part " "$source.log"; echo "::endgroup::"
+          done
+          exit "$status"
+
+      - name: Genre tables (tracks, sets, artists)
+        # Also not a gate: the track and sets tables are uploaded even if this fails.
+        continue-on-error: true
+        run: uv run --no-sync python -m src.enrichment.genre_tables
+
+      - name: AWS login again (the first session may be close to its hour)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_SILVER_BUILDER_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Upload the enrichment lookups (parts first, manifests last)
+        run: |
+          for source in spotify discogs; do
+            src="data/raw/bronze/api/source=$source/"
+            [ -d "$src" ] || continue
+            dst="s3://$BRA_PRIVATE_BUCKET/bronze/api/source=$source/"
+            aws s3 sync "$src" "$dst" --exclude "*manifest.json" --exclude "*.tmp" --only-show-errors
+            aws s3 sync "$src" "$dst" --exclude "*" --include "*manifest.json" --only-show-errors
+          done
+
+      - name: Upload the new silver runs (data first, manifest last)
         # A run counts only once its manifest exists (the commit marker), so it must land last:
         # `aws s3 sync` uploads in parallel and could otherwise publish the manifest first.
         # No --delete: the role can't, and runs never change.
@@ -92,8 +152,10 @@ jobs:
       - name: Summary
         run: |
           {
-            for table in cleaned_boiler_room_data sets_table; do
-              latest=$(ls -d "data/processed/silver/$table"/run=* | sort | tail -n 1)
+            for table in cleaned_boiler_room_data sets_table \
+                cleaned_br_data_genres sets_table_genres artist_table; do
+              latest=$(ls -d "data/processed/silver/$table"/run=* 2>/dev/null | sort | tail -n 1)
+              if [ -z "$latest" ]; then echo "### $table: no run"; continue; fi
               echo "### Latest silver run: $table"
               echo '```json'
               jq '{runId, rows, gitCommit, previousRunId: .quality.previousRunId,
