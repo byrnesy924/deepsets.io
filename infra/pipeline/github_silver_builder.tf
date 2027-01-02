@@ -54,6 +54,15 @@ data "aws_iam_policy_document" "silver_builder" {
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.private.arn}/silver/*"]
   }
+
+  # Output: the chat's gold tables (src/export_chat_tables.py), read back to skip unchanged
+  # data. Only tables.v1: the older gold/chat/sets.v1 and anything else under gold/ stay out of
+  # reach. No delete.
+  statement {
+    sid       = "ReadWriteChatTables"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.private.arn}/gold/chat/tables.v1/*"]
+  }
 }
 
 resource "aws_iam_role_policy" "silver_builder" {

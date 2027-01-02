@@ -11,10 +11,13 @@
 #     silver/cleaned_br_data_genres/    the track table + genre columns
 #     silver/sets_table_genres/         the sets table + genre columns
 #     silver/artist_table/              one row per artist, remixer and DJ, with genres
+#   then the chat's gold from those (src/export_chat_tables.py; also never blocks the upload):
+#     gold/chat/tables.v1/              artists, sets and tracklists with genres, for the chat
+#                                       Lambda (it may get ahead of the map until publish-graph)
 #
 # Credentials: AWS through OIDC (no stored key; role boiler-room-silver-builder, defined in
 # infra/pipeline/github_silver_builder.tf). It reads bronze runs and silver and writes silver and
-# the Spotify / Discogs lookups; it can't delete anything. Secrets: SPOTIFY_CLIENT_ID,
+# the Spotify / Discogs lookups and the chat tables; it can't delete anything. Secrets: SPOTIFY_CLIENT_ID,
 # SPOTIFY_CLIENT_SECRET, DISCOGS_USER_TOKEN. It exists only inside the `production` environment, which only `main`
 # may use.
 # Same bronze as the latest silver run -> "unchanged": the run is reused and nothing is uploaded.
@@ -120,6 +123,7 @@ jobs:
 
       - name: Genre tables (tracks, sets, artists)
         # Also not a gate: the track and sets tables are uploaded even if this fails.
+        id: genres
         continue-on-error: true
         run: uv run --no-sync python -m src.enrichment.genre_tables
 
@@ -149,6 +153,16 @@ jobs:
           aws s3 sync data/processed/silver "s3://$BRA_PRIVATE_BUCKET/silver/" \
             --exclude "*" --include "*_manifest.json" --only-show-errors
 
+      - name: Chat tables (gold; artists, sets, tracklists with genres)
+        # After the silver upload, so the chat never points at silver S3 doesn't have. Writes
+        # gold/chat/tables.v1/ (pointer last; unchanged data writes nothing). Not a gate either.
+        if: steps.genres.outcome == 'success'
+        id: chat
+        continue-on-error: true
+        run: |
+          set -o pipefail  # keep the export's exit status through tee
+          uv run --no-sync python -m src.export_chat_tables --bucket "$BRA_PRIVATE_BUCKET" | tee chat.log
+
       - name: Summary
         run: |
           {
@@ -163,5 +177,7 @@ jobs:
                 "$latest/_manifest.json"
               echo '```'
             done
+            echo "### Chat tables: ${{ steps.chat.outcome }}"
+            [ -f chat.log ] && { echo '```'; cat chat.log; echo '```'; }
             echo 'Next: Actions > publish-graph > Run workflow.'
           } >> "$GITHUB_STEP_SUMMARY"

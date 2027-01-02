@@ -8,9 +8,9 @@ for "not found": it returns an empty result with a ``note`` instead.
 The tool names match the retrieval steps in agents.py (``RetrievalStep``). Wiring (core.py runs a
 TriagePlan's steps through ``AgentTools.run``) is not done yet.
 
-Implemented: exact_artist_retrieval, get_neighbours, get_island, get_sets, shortest_path,
-genre_search, graph_overview, run. Not yet: vector_search_artists, vector_search_only_djs
-(skeletons).
+Implemented: exact_artist_retrieval, get_neighbours, get_island, get_sets, get_artist,
+shortest_path, genre_search, graph_overview, run. Not yet: vector_search_artists,
+vector_search_only_djs (skeletons).
 
 Edge direction (graph contract): ``played``/``remixed`` run source -> target, where the source is
 the DJ who played (or remixed) a track by the target. ``collab``/``b2b`` are undirected.
@@ -26,6 +26,7 @@ from rapidfuzz import fuzz, process
 from src.chat.agents import (
     ExactArtistRetrieval,
     GenreSearch,
+    GetArtist,
     GetIsland,
     GetNeighbours,
     GetSets,
@@ -48,9 +49,78 @@ MAX_GENRE_RESULTS = 10
 MAX_OVERVIEW_ISLANDS = 5
 MAX_OVERVIEW_MEMBERS = 5
 MAX_OVERVIEW_ARTISTS = 10
+MAX_ARTIST_TAGS = 5  # per genre source in an artist profile
+MAX_SET_TAGS = 5  # per genre source on a set in get_sets
+MAX_TOP_SETS = 5  # in genre_search
+MAX_KNOWN_GENRES = 40  # suggestions when no genre matches
 FUZZY_MIN_SCORE = 80  # rapidfuzz 0-100; below this a name is "no match"
 
 UNDIRECTED_TYPES = frozenset({"collab", "b2b"})
+
+# Where a track's genre tags come from (kept apart: none is reliable alone). 1001: the
+# tracklist's label; discogs: the matched release's genres and styles; spotify: its artists'
+# (and remixers') Spotify genres, from the artists table.
+GENRE_SOURCES = ("1001", "discogs", "spotify")
+
+
+@dataclass(frozen=True)
+class _TrackTags:
+    """Every track's tags per source, built once per chat data version."""
+
+    by_track: dict[str, list[dict[str, frozenset[str]]]]  # set_id -> per track: source -> tags
+    vocabulary: dict[str, dict[str, str]]  # source -> casefolded tag -> as written
+    frequency: dict[str, Counter[str]]  # source -> tag as written -> tracks
+    coverage: dict[str, float]  # source -> share of tracks with at least one tag
+
+
+_tags_cache: dict[str, _TrackTags] = {}  # chat data version -> tags; one entry, the newest
+
+
+def _track_tags_for(sets: SetLists) -> _TrackTags:
+    cached = _tags_cache.get(sets.version)
+    if cached is not None:
+        return cached
+    vocabulary: dict[str, dict[str, str]] = {src: {} for src in GENRE_SOURCES}
+    frequency: dict[str, Counter[str]] = {src: Counter() for src in GENRE_SOURCES}
+    tagged: Counter[str] = Counter()
+    by_track: dict[str, list[dict[str, frozenset[str]]]] = {}
+    total = 0
+    for set_id, tracks in sets.tracklists.items():
+        rows = []
+        for t in tracks:
+            spotify: list[str] = []
+            for name in (*t.artist_names, *t.remixers):
+                artist = sets.artist(name)
+                if artist is not None:
+                    spotify.extend(artist.spotify_genres)
+            raw = {
+                "1001": [t.genre] if t.genre else [],
+                "discogs": [*t.discogs_genres, *t.discogs_styles],
+                "spotify": spotify,
+            }
+            row = {}
+            for src, values in raw.items():
+                row[src] = frozenset(v.casefold() for v in values)
+                for v in dict.fromkeys(values):
+                    vocabulary[src].setdefault(v.casefold(), v)
+                    frequency[src][v] += 1
+                tagged[src] += bool(values)
+            rows.append(row)
+            total += 1
+        by_track[set_id] = rows
+    result = _TrackTags(
+        by_track=by_track,
+        vocabulary=vocabulary,
+        frequency=frequency,
+        coverage={src: tagged[src] / total if total else 0.0 for src in GENRE_SOURCES},
+    )
+    _tags_cache.clear()
+    _tags_cache[sets.version] = result
+    return result
+
+
+def _tag_counts(counts, cap: int = MAX_ARTIST_TAGS) -> list[dict[str, Any]]:
+    return [{"tag": tag, "n": n} for tag, n in counts[:cap]]
 
 
 @dataclass(frozen=True)
@@ -135,44 +205,54 @@ class AgentTools:
         return result
 
     def genre_search(
-        self, genre: str, year_from: int | None = None, year_to: int | None = None
+        self,
+        genre: str,
+        year_from: int | None = None,
+        year_to: int | None = None,
+        source: str = "all",
     ) -> dict[str, Any]:
-        """Who played the most tracks of a genre, optionally within a span of years.
+        """Tracks, artists, DJs, sets and islands of a genre, optionally within a span of years.
 
-        Genre lives on the per-play records (a DJ playing a track in a set), which in the chat
-        data are the tracks in ``SetLists.tracklists`` (the graph's edges carry no genre). So
-        this filters those tracks by genre (and by set year), then counts plays for each track
-        artist, each DJ, and each island the artists belong to.
+        Genre lives on the plays (a DJ playing a track in a set): the tracks in
+        ``SetLists.tracklists``. A track's tags come from three sources, kept apart because none
+        is reliable alone (``GENRE_SOURCES``): its 1001tracklists label, the Discogs genres and
+        styles of its release, and the Spotify genres of its artists. A track counts when any
+        searched source tags it with a matching genre; ``tracks_by_source`` says which.
+        ``artists_tagged`` are the artists Spotify itself tags with the genre, most played first.
 
-        TODO: only the scraped label exists (about a third of tracks). Enriched sets should
-        include genre information (Discogs/Spotify genres, set write-ups) so this covers every
-        track and also the genres of whole sets and artists.
-
-        ``genre`` is matched against the genres actually present: exact (casefolded), then as
-        part of a genre ("garage" matches "Bassline / Garage / Grime"), then fuzzily.
-        Returns: {"genre", "matched_genres", "years", "tracks", "sets", "top_artists": [{id,
-                  label, plays, island}], "top_djs": [{id, label, plays, sets}], "top_islands":
-                  [{"island", "plays", "size"}], "note"?}
+        ``genre`` is matched per source against the tags present: exact (casefolded), then as
+        part of a tag ("garage" matches "bassline / garage / grime"), then fuzzily.
+        Returns: {"genre", "source", "matched_genres": {source: [...]}, "years", "tracks",
+                  "tracks_by_source", "sets", "top_artists": [{id, label, plays, island}],
+                  "top_djs": [{id, label, plays, sets}], "top_sets": [{set_id, djs, date,
+                  tracks}], "artists_tagged": [{id, label, plays}], "top_islands": [{"island",
+                  "plays", "size"}], "coverage", "note"?}
         """
         if self.sets is None:
             return {"genre": genre, "note": "Set lists aren't available right now."}
-        vocabulary: dict[str, str] = {}  # casefolded -> as written
-        for tracks in self.sets.tracklists.values():
-            for t in tracks:
-                if t.genre:
-                    vocabulary.setdefault(t.genre.casefold(), t.genre)
-        matched = self._match_genres(genre, vocabulary)
+        sources = GENRE_SOURCES if source == "all" else (source,)
+        tags = _track_tags_for(self.sets)
+        matched: dict[str, set[str]] = {}
+        for src in sources:
+            found = self._match_genres(genre, tags.vocabulary[src])
+            if found:
+                matched[src] = found
         if not matched:
+            known = Counter(
+                {g: n for src in sources for g, n in tags.frequency[src].items()}
+            ).most_common(MAX_KNOWN_GENRES)
             return {
                 "genre": genre,
+                "source": source,
                 "note": f"No genre matches '{genre}'.",
-                "known_genres": sorted(vocabulary.values()),
+                "known_genres": [g for g, _ in known],
             }
 
         artist_plays: Counter[str] = Counter()
         dj_plays: Counter[str] = Counter()
+        set_plays: Counter[str] = Counter()
         dj_sets: dict[str, set[str]] = {}
-        set_ids: set[str] = set()
+        by_source: Counter[str] = Counter()
         track_count = 0
         for s in self.sets.sets.values():
             if year_from or year_to:
@@ -182,18 +262,18 @@ class AgentTools:
                     year_to and s.set_date.year > year_to
                 ):
                     continue
-            for t in self.sets.tracklist(s.set_id):
-                if not t.genre or t.genre.casefold() not in matched:
+            for i, t in enumerate(self.sets.tracklist(s.set_id)):
+                track_tags = tags.by_track[s.set_id][i]
+                hits = [src for src, found in matched.items() if track_tags[src] & found]
+                if not hits:
                     continue
+                by_source.update(hits)
                 track_count += 1
-                set_ids.add(s.set_id)
+                set_plays[s.set_id] += 1
                 artist_plays.update(t.artist_names)
                 for dj in s.dj_names:
                     dj_plays[dj] += 1
                     dj_sets.setdefault(dj, set()).add(s.set_id)
-
-        def ref(name: str) -> dict[str, Any]:
-            return self._node_ref(name) if name in self.graph.nodes else {"id": name, "label": name}
 
         island_plays: Counter[int] = Counter()
         top_artists = []
@@ -202,30 +282,78 @@ class AgentTools:
             if isinstance(island, int):
                 island_plays[island] += plays
             if len(top_artists) < MAX_GENRE_RESULTS:
-                top_artists.append({**ref(name), "plays": plays, "island": island})
+                top_artists.append({**self._ref(name), "plays": plays, "island": island})
+        tagged = []
+        if "spotify" in matched:
+            for a in sorted(self.sets.artists.values(), key=lambda a: -a.play_count):
+                if matched["spotify"] & {g.casefold() for g in a.spotify_genres}:
+                    tagged.append({**self._ref(a.name), "plays": a.play_count})
+                    if len(tagged) == MAX_GENRE_RESULTS:
+                        break
         result: dict[str, Any] = {
             "genre": genre,
-            "matched_genres": [vocabulary[g] for g in matched],
+            "source": source,
+            "matched_genres": {
+                src: sorted(tags.vocabulary[src][g] for g in found)
+                for src, found in matched.items()
+            },
             "years": {"from": year_from, "to": year_to},
             "tracks": track_count,
-            "sets": len(set_ids),
+            "tracks_by_source": dict(by_source),
+            "sets": len(set_plays),
             "top_artists": top_artists,
             "top_djs": [
-                {**ref(dj), "plays": plays, "sets": len(dj_sets[dj])}
+                {**self._ref(dj), "plays": plays, "sets": len(dj_sets[dj])}
                 for dj, plays in dj_plays.most_common(MAX_GENRE_RESULTS)
             ],
+            "top_sets": [self._set_ref(s, n) for s, n in set_plays.most_common(MAX_TOP_SETS)],
+            "artists_tagged": tagged,
             "top_islands": [
                 {"island": k, "plays": plays, "size": len(self.graph.islands.get(k, ()))}
                 for k, plays in island_plays.most_common(5)
             ],
-            "caveat": "Genre is only labelled on about a third of tracks; counts are labelled "
-            "tracks only.",
+            "coverage": {
+                src: f"{tags.coverage[src]:.0%} of tracks have a {src} tag" for src in sources
+            },  # fmt: skip
         }
         if not track_count:
-            result["note"] = f"No labelled {genre} tracks found" + (
+            result["note"] = f"No {genre} tracks found" + (
                 " in those years." if year_from or year_to else "."
             )
         return result
+
+    def get_artist(self, artist: str) -> dict[str, Any]:
+        """One artist's profile from the artists table: plays, sets, first and last set, and
+        genres per source (capped at MAX_ARTIST_TAGS each). ``own_*`` counts describe their
+        tracks as other DJs played them; ``played_*`` and ``sets_1001`` what they played as a DJ.
+
+        Returns: {"artist": {id, label}, "roles", "plays", "tracks", "sets", "first_set",
+                  "last_set", "genres": {"spotify": [...], "own_1001": [{tag, n}],
+                  "own_discogs_genres", "own_discogs_styles", "played_1001",
+                  "played_discogs_genres", "played_discogs_styles", "sets_1001"},
+                  "spotify_match"} or a note.
+        """
+        if self.sets is None or not self.sets.artists:
+            return {"artist": artist, "note": "Artist profiles aren't available right now."}
+        row = self.sets.artist(artist.strip())  # exact name first, then the graph's fuzzy match
+        if row is None and (node_id := self._resolve(artist)) is not None:
+            row = self.sets.artist(node_id)
+        if row is None:
+            return {"artist": artist, "note": f"No artist profile matches '{artist}'."}
+        return {
+            "artist": self._ref(row.name),
+            "roles": list(row.roles),
+            "plays": row.play_count,
+            "tracks": row.track_count,
+            "sets": row.set_count,
+            "first_set": row.first_set_date.isoformat() if row.first_set_date else None,
+            "last_set": row.last_set_date.isoformat() if row.last_set_date else None,
+            "genres": {
+                "spotify": list(row.spotify_genres[:MAX_ARTIST_TAGS]),
+                **{k: _tag_counts(v) for k, v in row.genre_counts.items()},
+            },
+            "spotify_match": row.spotify_match,  # track_search is surer than name_search
+        }
 
     @staticmethod
     def _match_genres(query: str, vocabulary: dict[str, str]) -> set[str]:
@@ -382,9 +510,12 @@ class AgentTools:
 
         Resolve ``dj`` to a node id, then ``sets.sets_for_dj`` (newest first), capped at MAX_SETS.
         With ``with_tracklists`` add ``sets.tracklist(set_id)`` trimmed to MAX_TRACKS_PER_SET and
-        to the fields the answerer needs (position, title, artist, genre).
-        Returns: {"dj": {id, label}, "sets": [{"set_id", "date", "genres", "track_count",
-                  "set_url", "tracks"?}], "total", "truncated"} or a note if ``sets`` is None.
+        to the fields the answerer needs (position, title, artist, genre, discogs styles).
+        ``genres`` is the set page's own tags; ``genre_counts`` counts its tracks' tags per
+        source (top MAX_SET_TAGS each) and the DJs' own Spotify genres.
+        Returns: {"dj": {id, label}, "sets": [{"set_id", "date", "title", "genres",
+                  "genre_counts", "track_count", "set_url", "tracks"?}], "total", "truncated"}
+                  or a note if ``sets`` is None.
         """
         if self.sets is None:
             return {"dj": dj, "sets": [], "total": 0, "truncated": False,
@@ -400,14 +531,26 @@ class AgentTools:
                 "set_id": s.set_id,
                 "date": s.set_date.isoformat() if s.set_date else None,
                 "djs": list(s.dj_names),
+                "title": s.title,
                 "genres": list(s.genres),
                 "track_count": s.track_count,
                 "set_url": s.set_url,
             }
+            if s.genre_counts or s.dj_genres_spotify:
+                entry["genre_counts"] = {
+                    **{k: _tag_counts(v, MAX_SET_TAGS) for k, v in s.genre_counts.items()},
+                    "spotify_djs": list(s.dj_genres_spotify[:MAX_SET_TAGS]),
+                }
             if with_tracklists:
                 tracks = self.sets.tracklist(s.set_id)
                 entry["tracks"] = [
-                    {"position": t.position, "title": t.title, "artist": t.artist, "genre": t.genre}
+                    {
+                        "position": t.position,
+                        "title": t.title,
+                        "artist": t.artist,
+                        "genre": t.genre,
+                        "discogs_styles": list(t.discogs_styles),
+                    }
                     for t in tracks[:MAX_TRACKS_PER_SET]
                 ]
                 entry["tracks_truncated"] = len(tracks) > MAX_TRACKS_PER_SET
@@ -520,6 +663,20 @@ class AgentTools:
         """{"id", "label"} for a node: the compact form every tool uses to name an artist."""
         return {"id": node_id, "label": self.graph.nodes[node_id].get("label") or node_id}
 
+    def _ref(self, name: str) -> dict[str, Any]:
+        """``_node_ref`` for a graph node, else the name as it is (an artist the graph leaves
+        out, or chat data ahead of the map)."""
+        return self._node_ref(name) if name in self.graph.nodes else {"id": name, "label": name}
+
+    def _set_ref(self, set_id: str, tracks: int) -> dict[str, Any]:
+        s = self.sets.sets[set_id]
+        return {
+            "set_id": set_id,
+            "djs": list(s.dj_names),
+            "date": s.set_date.isoformat() if s.set_date else None,
+            "tracks": tracks,
+        }
+
 
 # What the dispatcher will use once ``run`` is written: step class -> (method name, args from step).
 _DISPATCH: dict[type, Callable[[AgentTools, Any], dict[str, Any]]] = {
@@ -529,7 +686,8 @@ _DISPATCH: dict[type, Callable[[AgentTools, Any], dict[str, Any]]] = {
     GetNeighbours: lambda t, s: t.get_neighbours(s.artist),
     GetIsland: lambda t, s: t.get_island(s.artist),
     ShortestPath: lambda t, s: t.shortest_path(s.from_artist, s.to_artist),
-    GenreSearch: lambda t, s: t.genre_search(s.genre, s.year_from, s.year_to),
+    GenreSearch: lambda t, s: t.genre_search(s.genre, s.year_from, s.year_to, s.source),
     GraphOverview: lambda t, s: t.graph_overview(),
     GetSets: lambda t, s: t.get_sets(s.dj, s.with_tracklists),
+    GetArtist: lambda t, s: t.get_artist(s.artist),
 }

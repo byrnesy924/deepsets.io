@@ -4,7 +4,14 @@ import json
 
 import pytest
 
-from src.chat.sets import LATEST_KEY, PREFIX, SCHEMA_VERSION, SetLists, SetListsLoader
+from src.chat.sets import (
+    LATEST_KEY,
+    PREFIX,
+    SCHEMA_VERSION,
+    TABLES_LATEST_KEY,
+    SetLists,
+    SetListsLoader,
+)
 from src.storage import LocalStorage
 
 
@@ -82,3 +89,19 @@ def test_loader_refuses_a_bad_hash_and_keeps_serving_old_data(storage):
 def test_loader_raises_when_nothing_is_published(storage):
     with pytest.raises(FileNotFoundError):
         SetListsLoader(storage).get()
+
+
+class _NoTablesAccess(LocalStorage):
+    """As on Lambda without ListBucket: a missing tables pointer is AccessDenied, not None."""
+
+    def get(self, key):
+        if key == TABLES_LATEST_KEY:
+            raise PermissionError("AccessDenied")
+        return super().get(key)
+
+
+def test_loader_falls_back_to_the_older_file_without_tables(tmp_path):
+    storage = _NoTablesAccess(tmp_path)
+    publish(storage, "v1", [_set("a")])
+    data = SetListsLoader(storage).get()
+    assert data.version == "v1" and data.artists == {}
