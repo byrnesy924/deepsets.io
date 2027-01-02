@@ -330,7 +330,13 @@ curl.exe -N -H "Content-Type: application/json" --data "@tests/fixtures/chat_req
   the zip is reproducible, so it is byte for byte the old package.
 - The Worker secrets `CHAT_ORIGIN` / `CHAT_ORIGIN_SECRET` stay as they are; change them only when
   the Function URL changes or the secret is rotated (section E).
-- **The chat's sets and tracklists** are a gold file in the private bucket, not part of the zip.
+- **The chat's artists, sets and tracklists (with genres)** are three gold tables in the private
+  bucket, `gold/chat/tables.v1/` (`src/export_chat_tables.py`). build-silver writes them
+  automatically after the genre tables, so there is nothing to upload by hand; by hand:
+  `uv run python -m src.export_chat_tables --bucket $env:BRA_PRIVATE_BUCKET`. They follow the
+  newest silver, so they can be ahead of the map until publish-graph runs. Until they first
+  exist the chat reads the older single file below.
+- **The older single file** (`gold/chat/sets.v1/`, sets and tracklists without genres).
   After publishing a graph from a **new silver run** (section B), upload the matching file, or
   the chat answers about the old sets:
   `uv run python -m src.export_chat_sets --bucket $env:BRA_PRIVATE_BUCKET` (prints the silver
@@ -345,7 +351,7 @@ variables), reading local mirrors of the live stores instead of R2 and S3
 ```powershell
 # once per new silver run: the local data (mirrors of the graph bucket and the private bucket)
 uv run python -m src.publish_graph publish     # graph -> data/processed/publish/public/
-uv run python -m src.export_chat_sets          # sets  -> data/processed/publish/private/
+uv run python -m src.export_chat_tables        # chat tables -> data/processed/publish/private/
 
 uv run python -m src.chat_local serve          # API on http://localhost:8000, reloads on save
 uv run python -m src.chat_local ask            # second terminal: a conversation (empty line quits)

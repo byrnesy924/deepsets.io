@@ -78,16 +78,27 @@ class GetSets(BaseModel):
     with_tracklists: bool
 
 
-class GenreSearch(BaseModel):
-    """Who played the most tracks of a genre (optionally within a span of years): top artists,
-    DJs and islands. Genre is only known for about a third of tracks."""
+class GetArtist(BaseModel):
+    """One artist's profile: plays, sets, first and last set, and genres from each source:
+    Spotify's genres for the artist, and 1001tracklists and Discogs tags of the tracks they made
+    and of the tracks they played as a DJ."""
 
-    # TODO: enriched sets (Discogs/Spotify genres, LLM write-ups) should add genre information
-    # so this covers every track and artist, not just the scraped labels. See sets.py.
+    tool: Literal["get_artist"]
+    artist: str
+
+
+class GenreSearch(BaseModel):
+    """Tracks, artists, DJs, sets and islands of a genre (optionally within a span of years).
+    Genres come from three sources, none fully reliable: 1001tracklists labels, Discogs genres
+    and styles, and the track artists' Spotify genres."""
+
     tool: Literal["genre_search"]
     genre: str = Field(description="The genre as the user wrote it")
     year_from: int | None
     year_to: int | None
+    source: Literal["all", "1001", "discogs", "spotify"] = Field(
+        description="Which genre source to search; 'all' unless the user names one"
+    )
 
 
 class GraphOverview(BaseModel):
@@ -104,6 +115,7 @@ RetrievalStep = (
     | ShortestPath
     | GetIsland
     | GetSets
+    | GetArtist
     | GenreSearch
     | GraphOverview
 )
@@ -142,7 +154,10 @@ You plan retrieval for a chat about a graph of live streamed DJ sets. \
 Nodes are artists (DJs and the producers whose tracks they played); \
 a directed edge means one artist played another's track. \
 Islands are communities of closely linked artists. \
-Each set has data including a date, a DJ, genres and a tracklist.
+Each set has data including a date, a DJ, genres and a tracklist. \
+Each artist has genres from Spotify, and counts of the 1001tracklists and Discogs genres of \
+the tracks they made and the tracks they played. \
+No genre source is fully reliable: treat genres as context, not fact.
 
 Read the user's latest message (earlier messages resolve words like "him" or "that set") and \
 return the plan: classify the question, pull out the entities and filters it names, and choose \
@@ -250,9 +265,7 @@ def conversation(
     """The turn's messages for the API; ``with_context`` appends the screen context, ``facts``
     the retrieved graph data, and ``off_topic`` the lockout warning, to the question as tagged
     data (never the system prompt: the visitor controls the question)."""
-    messages: list[MessageParam] = [
-        {"role": m.role, "content": m.content} for m in turn.messages
-    ]
+    messages: list[MessageParam] = [{"role": m.role, "content": m.content} for m in turn.messages]
     ctx = turn.context
     hint = {
         k: v

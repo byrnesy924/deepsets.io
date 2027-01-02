@@ -200,6 +200,24 @@ upload them once, per source:
 `aws s3 sync data/raw/bronze/api/source=<source>/ "s3://$bucket/bronze/api/source=<source>/"`
 (parts first, then `--exclude "*" --include "*manifest.json"`).
 
+## Chat gold: `gold/chat/tables.v1/` (**built**: `src/export_chat_tables.py`)
+Three tables from the genre silver, for the chat Lambda, each source's tags kept apart:
+
+| Table | One row per | Genres |
+|---|---|---|
+| `artists` | artist, remixer, DJ | `spotify` (their own); `own_*` (their tracks as others played them: 1001, Discogs genres/styles); `played_*` and `sets_1001` (what they played as a DJ) |
+| `sets` | set, newest first | `1001_set` (the page's tags); track counts for 1001, Discogs genres/styles and the artists' Spotify genres; `spotify_djs` |
+| `tracklists` | set: its tracks in order | per track `1001`, `discogs_genres`, `discogs_styles` (Spotify via the artists table) |
+
+- One `latest.json` (written last) names all three, so the chat never mixes versions. The
+  export refuses genre runs built from different track runs.
+- build-silver runs it after the silver upload (`continue-on-error`); the role may write only
+  `gold/chat/tables.v1/*`. It follows the newest silver, so it can be ahead of the map until
+  publish-graph runs (accepted: one button).
+- The chat (`src/chat/sets.py`) loads all three (about 2.5 MB gzipped, ~1 s); it falls back to
+  `gold/chat/sets.v1/` until the tables exist. Tools: `genre_search` (per source, `source`
+  filter, `artists_tagged`, `top_sets`, coverage), `get_artist` (new), `get_sets` (set genres).
+
 ## Dependencies
 - `sets_table` (`src/silver_sets.py`) is on `main` since 2026-12-26.
 - The latest local silver run (2026-11-29) is legacy data with no `set_id` and no sets run.
